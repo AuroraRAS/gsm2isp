@@ -57,6 +57,7 @@ enum {
     SERIAL_LINE_CAPACITY = GSM_SMS_TEXT_CAPACITY * 4,
 #if GSM2SIP_ENABLE_VOICE
     CALL_CLCC_SETUP_GRACE_MS = 5000,
+    CALL_CLCC_REPLY_TIMEOUT_MS = 2500,
 #endif
 #if GSM2SIP_ENABLE_SMS
     SMS_ASSEMBLY_LIMIT = 32,
@@ -636,7 +637,7 @@ static void warn_port_contention(struct ser_priv *p, const char *line)
         return;
     p->last_contention_warn_ms = t;
     LOG_WRN("serial",
-            "unexpected AT response '%s' on %s — another process (such as ModemManager) appears to be sharing this serial port; stop ModemManager or exclude this device before using --modem-backend serial",
+            "unexpected AT response '%s' on %s (possible delayed modem reply or another process sharing this serial port)",
             line ? line : "", p->info.path_or_port);
 }
 
@@ -1536,7 +1537,11 @@ static void poll_clcc(struct ser_priv *p)
     if (!p->call_active)
         return;
 
-    if (run_at_cmd(p, "AT+CLCC", 800, false) != 0 || !p->call_active)
+    /* Some modems delay the CLCC reply while delivering SMS notifications.
+     * Keep the transaction open so its final OK stays with this poll. */
+    int rc = run_at_cmd(p, "AT+CLCC", CALL_CLCC_REPLY_TIMEOUT_MS, false);
+    p->last_clcc_ms = now_ms();
+    if (rc != 0 || !p->call_active)
         return;
 
     bool found = false;
@@ -1963,7 +1968,6 @@ static void *serial_thread_main(void *arg)
         if (p->ring_pending_emit && now_ms() - p->ring_seen_ms >= 150) {
             p->ring_pending_emit = false;
             if (p->call_active) {
-                p->last_clcc_ms = now_ms();
                 poll_clcc(p);
                 if (p->call_active && !p->call_emitted) {
                     p->call_emitted = true;
@@ -2000,11 +2004,8 @@ static void *serial_thread_main(void *arg)
         if (!p->stopping && !p->disconnected && p->call_active && !p->ring_pending_emit) {
             long long clcc_interval = (p->call_dir == MODEM_CALL_DIR_INCOMING && !p->call_number[0])
                 ? 250 : 350;
-            long long t = now_ms();
-            if (t - p->last_clcc_ms >= clcc_interval) {
-                p->last_clcc_ms = t;
+            if (now_ms() - p->last_clcc_ms >= clcc_interval)
                 poll_clcc(p);
-            }
         }
 #endif
     }

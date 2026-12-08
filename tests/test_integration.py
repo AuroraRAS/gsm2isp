@@ -3494,6 +3494,77 @@ def run_serial_ucs2_sms_quirks_test(bin_path: str):
         sim2.close()
 
 
+def run_serial_sms_during_call_test(bin_path):
+    print("Testing multipart SMS during a delayed call status poll...")
+    sim = AtModemSimulator(supports_pdu=True)
+    phone = MiniSipEndpoint(0)
+    sip_port = find_free_udp_port()
+    poll_started = threading.Event()
+    release_poll = threading.Event()
+    number = "+16505550102"
+    late_status = f'+CLCC: 1,0,0,0,0,"{number}",145,""'
+
+    def delayed_clcc():
+        poll_started.set()
+        release_poll.wait(timeout=4)
+        return [late_status]
+
+    proc, logs, drain = start_logged_process([
+        bin_path, "--modem-backend", "serial", "--serial-port", sim.slave_path,
+        "--audio-backend", "alsa", "--audio-in", "null", "--audio-out", "null",
+        "--sip-listen", f"127.0.0.1:{sip_port}",
+        "--sip-peer", f"sip:phone@127.0.0.1:{phone.port}", "--log-level", "debug",
+    ])
+    try:
+        deadline = time.monotonic() + 5
+        while not any("bridge running:" in line for line in logs):
+            assert proc.poll() is None and time.monotonic() < deadline, "".join(logs)
+            time.sleep(0.02)
+
+        call_id = phone.send_invite(sip_port, number)
+        sim.wait_cmd(f"ATD{number};")
+        sim.call_state = 0
+        answer = phone.wait_for(lambda p: p["headers"].get("call-id") == call_id
+                                and p["first"].startswith("SIP/2.0 200 "))
+        phone.send_ack(sip_port, answer, number)
+        sim.clcc_override = delayed_clcc
+        assert poll_started.wait(timeout=3), "".join(logs)
+
+        first_part = sms_deliver_pdu("+15551234567", "Hello ", concat=(42, 2, 1, False))
+        sim.write_sms_pdu(first_part)
+        # The modem delivers the remaining part after the old 800 ms deadline.
+        time.sleep(1.2)
+        sim.write_sms_pdu(sms_deliver_pdu("+15551234567", "during the call",
+                                         concat=(42, 2, 2, False)))
+        message = phone.wait_for(lambda p: p["first"].startswith("MESSAGE "), timeout=2)
+        assert message["body"] == "[+15551234567] Hello during the call", message
+
+        bye = phone.send_bye(sip_port, answer, number)
+        assert bye["first"].startswith("SIP/2.0 200 "), bye
+        release_poll.set()
+        sim.wait_cmd("AT+CHUP")
+        proc.send_signal(signal.SIGINT)
+        assert proc.wait(timeout=5) == 0
+        drain.join(timeout=2)
+
+        trace = "".join(logs)
+        assert "AT timeout on 'AT+CLCC'" not in trace, trace
+        assert "unexpected AT response" not in trace, trace
+        reply = trace.index(f"<< {late_status}")
+        while_poll_pending = trace[trace.index(first_part.hex().upper()):reply]
+        assert ">> AT+CLCC" not in while_poll_pending, trace
+        assert reply < trace.index(">> AT+CHUP"), trace
+        print("  -> PASS (multipart SMS forwarded and delayed CLCC completed before hangup)")
+    finally:
+        release_poll.set()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        drain.join(timeout=2)
+        phone.close()
+        sim.close()
+
+
 def run_serial_multipart_sms_test(bin_path):
     print("Testing multipart SMS reassembly from direct and stored PDUs...")
     sim = AtModemSimulator(supports_pdu=True)
@@ -3606,6 +3677,7 @@ def main():
     run_serial_volte_quirks_test(bin_path)
     run_serial_sim_recovery_and_contention_test(bin_path)
     run_serial_ucs2_sms_quirks_test(bin_path)
+    run_serial_sms_during_call_test(bin_path)
     run_serial_multipart_sms_test(bin_path)
     try:
         find_free_udp_port("::1")
