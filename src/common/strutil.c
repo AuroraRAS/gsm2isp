@@ -1,8 +1,10 @@
 #include "common/strutil.h"
 
 #include <ctype.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
@@ -191,7 +193,7 @@ bool gsm_is_ascii_gsm(const char *s)
     return true;
 }
 
-static int hex_val(char c)
+int gsm_hex_val(char c)
 {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
@@ -272,29 +274,42 @@ int gsm_utf8_to_ucs2_hex(const char *utf8, char *hex_out, size_t hex_sz)
     return 0;
 }
 
+size_t gsm_utf8_encode_cp(uint32_t cp, char out[4])
+{
+    if (!out)
+        return 0;
+    if (cp < 0x80) {
+        out[0] = (char)cp;
+        return 1;
+    } else if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    } else if (cp <= 0xFFFF) {
+        if (cp >= 0xD800 && cp <= 0xDFFF)
+            return 0;
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    } else if (cp <= 0x10FFFF) {
+        out[0] = (char)(0xF0 | (cp >> 18));
+        out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[3] = (char)(0x80 | (cp & 0x3F));
+        return 4;
+    }
+    return 0;
+}
+
 static int emit_utf8_cp(uint32_t cp, char *out, size_t out_sz, size_t *pos)
 {
-    if (cp < 0x80) {
-        if (*pos + 2 > out_sz) return -1;
-        out[(*pos)++] = (char)cp;
-    } else if (cp < 0x800) {
-        if (*pos + 3 > out_sz) return -1;
-        out[(*pos)++] = (char)(0xC0 | (cp >> 6));
-        out[(*pos)++] = (char)(0x80 | (cp & 0x3F));
-    } else if (cp <= 0xFFFF) {
-        if (*pos + 4 > out_sz) return -1;
-        out[(*pos)++] = (char)(0xE0 | (cp >> 12));
-        out[(*pos)++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-        out[(*pos)++] = (char)(0x80 | (cp & 0x3F));
-    } else if (cp <= 0x10FFFF) {
-        if (*pos + 5 > out_sz) return -1;
-        out[(*pos)++] = (char)(0xF0 | (cp >> 18));
-        out[(*pos)++] = (char)(0x80 | ((cp >> 12) & 0x3F));
-        out[(*pos)++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-        out[(*pos)++] = (char)(0x80 | (cp & 0x3F));
-    } else {
+    char buf[4];
+    size_t n = gsm_utf8_encode_cp(cp, buf);
+    if (n == 0 || *pos + n + 1 > out_sz)
         return -1;
-    }
+    memcpy(out + *pos, buf, n);
+    *pos += n;
     return 0;
 }
 
@@ -309,10 +324,10 @@ int gsm_ucs2_hex_to_utf8(const char *hex, char *utf8_out, size_t utf8_sz)
 
     size_t pos = 0;
     for (size_t i = 0; i < len; i += 4) {
-        int d0 = hex_val(hex[i]);
-        int d1 = hex_val(hex[i + 1]);
-        int d2 = hex_val(hex[i + 2]);
-        int d3 = hex_val(hex[i + 3]);
+        int d0 = gsm_hex_val(hex[i]);
+        int d1 = gsm_hex_val(hex[i + 1]);
+        int d2 = gsm_hex_val(hex[i + 2]);
+        int d3 = gsm_hex_val(hex[i + 3]);
         if (d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0)
             return -1;
 
@@ -321,10 +336,10 @@ int gsm_ucs2_hex_to_utf8(const char *hex, char *utf8_out, size_t utf8_sz)
 
         if (u16 >= 0xD800 && u16 <= 0xDBFF) {
             if (i + 8 <= len) {
-                int s0 = hex_val(hex[i + 4]);
-                int s1 = hex_val(hex[i + 5]);
-                int s2 = hex_val(hex[i + 6]);
-                int s3 = hex_val(hex[i + 7]);
+                int s0 = gsm_hex_val(hex[i + 4]);
+                int s1 = gsm_hex_val(hex[i + 5]);
+                int s2 = gsm_hex_val(hex[i + 6]);
+                int s3 = gsm_hex_val(hex[i + 7]);
                 if (s0 >= 0 && s1 >= 0 && s2 >= 0 && s3 >= 0) {
                     uint16_t lo = (uint16_t)((s0 << 12) | (s1 << 8) | (s2 << 4) | s3);
                     if (lo >= 0xDC00 && lo <= 0xDFFF) {
@@ -343,4 +358,155 @@ int gsm_ucs2_hex_to_utf8(const char *hex, char *utf8_out, size_t utf8_sz)
 
     utf8_out[pos] = '\0';
     return 0;
+}
+
+bool gsm_utf8_validate(const char *str, size_t len)
+{
+    if (!str)
+        return false;
+
+    const unsigned char *p = (const unsigned char *)str;
+    size_t i = 0;
+
+    while (i < len) {
+        unsigned char c = p[i];
+        if (c == 0x00)
+            return false;
+        if (c < 0x80) {
+            ++i;
+            continue;
+        }
+        if ((c & 0xE0) == 0xC0) {
+            if (i + 1 >= len || (p[i + 1] & 0xC0) != 0x80)
+                return false;
+            uint32_t cp = ((uint32_t)(c & 0x1F) << 6) | (uint32_t)(p[i + 1] & 0x3F);
+            if (cp < 0x80)
+                return false;
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0) {
+            if (i + 2 >= len || (p[i + 1] & 0xC0) != 0x80 || (p[i + 2] & 0xC0) != 0x80)
+                return false;
+            uint32_t cp = ((uint32_t)(c & 0x0F) << 12) |
+                          ((uint32_t)(p[i + 1] & 0x3F) << 6) |
+                          (uint32_t)(p[i + 2] & 0x3F);
+            if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))
+                return false;
+            i += 3;
+        } else if ((c & 0xF8) == 0xF0) {
+            if (i + 3 >= len || (p[i + 1] & 0xC0) != 0x80 ||
+                (p[i + 2] & 0xC0) != 0x80 || (p[i + 3] & 0xC0) != 0x80)
+                return false;
+            uint32_t cp = ((uint32_t)(c & 0x07) << 18) |
+                          ((uint32_t)(p[i + 1] & 0x3F) << 12) |
+                          ((uint32_t)(p[i + 2] & 0x3F) << 6) |
+                          (uint32_t)(p[i + 3] & 0x3F);
+            if (cp < 0x10000 || cp > 0x10FFFF)
+                return false;
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static bool strbuf_ensure(struct gsm_strbuf *sb, size_t extra)
+{
+    if (!sb || sb->failed)
+        return false;
+    if (extra > SIZE_MAX - sb->len - 1) {
+        sb->failed = true;
+        return false;
+    }
+    size_t needed = sb->len + extra + 1;
+    if (needed <= sb->cap)
+        return true;
+
+    size_t ncap = sb->cap ? sb->cap : 64;
+    while (ncap < needed) {
+        if (ncap > SIZE_MAX / 2) {
+            ncap = needed;
+            break;
+        }
+        ncap *= 2;
+    }
+    char *nbuf = realloc(sb->data, ncap);
+    if (!nbuf) {
+        sb->failed = true;
+        return false;
+    }
+    sb->data = nbuf;
+    sb->cap = ncap;
+    return true;
+}
+
+void gsm_strbuf_init(struct gsm_strbuf *sb)
+{
+    if (!sb)
+        return;
+    sb->data = NULL;
+    sb->len = 0;
+    sb->cap = 0;
+    sb->failed = false;
+    if (strbuf_ensure(sb, 0))
+        sb->data[0] = '\0';
+}
+
+void gsm_strbuf_free(struct gsm_strbuf *sb)
+{
+    if (!sb)
+        return;
+    free(sb->data);
+    sb->data = NULL;
+    sb->len = 0;
+    sb->cap = 0;
+    sb->failed = false;
+}
+
+void gsm_strbuf_append_c(struct gsm_strbuf *sb, char c)
+{
+    if (!strbuf_ensure(sb, 1))
+        return;
+    sb->data[sb->len++] = c;
+    sb->data[sb->len] = '\0';
+}
+
+void gsm_strbuf_append(struct gsm_strbuf *sb, const char *str)
+{
+    if (!str)
+        return;
+    size_t slen = strlen(str);
+    if (!strbuf_ensure(sb, slen))
+        return;
+    if (slen > 0) {
+        memcpy(sb->data + sb->len, str, slen);
+        sb->len += slen;
+    }
+    sb->data[sb->len] = '\0';
+}
+
+void gsm_strbuf_append_fmt(struct gsm_strbuf *sb, const char *fmt, ...)
+{
+    if (!sb || sb->failed || !fmt)
+        return;
+
+    va_list ap, ap_copy;
+    va_start(ap, fmt);
+    va_copy(ap_copy, ap);
+    int needed = vsnprintf(NULL, 0, fmt, ap_copy);
+    va_end(ap_copy);
+
+    if (needed < 0) {
+        va_end(ap);
+        sb->failed = true;
+        return;
+    }
+    if (!strbuf_ensure(sb, (size_t)needed)) {
+        va_end(ap);
+        return;
+    }
+    vsnprintf(sb->data + sb->len, (size_t)needed + 1, fmt, ap);
+    va_end(ap);
+    sb->len += (size_t)needed;
 }

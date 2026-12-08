@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 /**
  * Safe bounded string copy; always NUL-terminates if dst_sz > 0.
@@ -66,5 +67,41 @@ int gsm_utf8_to_ucs2_hex(const char *utf8, char *hex_out, size_t hex_sz);
  * Returns 0 on success, -1 on invalid hex or insufficient buffer.
  */
 int gsm_ucs2_hex_to_utf8(const char *hex, char *utf8_out, size_t utf8_sz);
+
+/**
+ * Decode a single hexadecimal character ('0'-'9', 'a'-'f', 'A'-'F').
+ * Returns 0..15 on success, or -1 if `c` is not a hex digit.
+ */
+int gsm_hex_val(char c);
+
+/**
+ * Validate `len` bytes of `str` as strict RFC 3629 UTF-8.
+ * Rejects embedded NUL bytes, overlong encodings, UTF-16 surrogates,
+ * truncated sequences, and code points above U+10FFFF.
+ */
+bool gsm_utf8_validate(const char *str, size_t len);
+
+/**
+ * Encode a Unicode scalar value `cp` into `out[4]` as UTF-8.
+ * Returns the number of bytes written (1..4), or 0 if `cp` is invalid.
+ */
+size_t gsm_utf8_encode_cp(uint32_t cp, char out[4]);
+
+/**
+ * Simple growable NUL-terminated string buffer.
+ */
+struct gsm_strbuf {
+    char *data;
+    size_t len;
+    size_t cap;
+    bool failed;
+};
+
+void gsm_strbuf_init(struct gsm_strbuf *sb);
+void gsm_strbuf_free(struct gsm_strbuf *sb);
+void gsm_strbuf_append_c(struct gsm_strbuf *sb, char c);
+void gsm_strbuf_append(struct gsm_strbuf *sb, const char *str);
+void gsm_strbuf_append_fmt(struct gsm_strbuf *sb, const char *fmt, ...)
+    __attribute__((format(printf, 2, 3)));
 
 #endif /* GSM2SIP_COMMON_STRUTIL_H */

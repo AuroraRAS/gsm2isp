@@ -1,6 +1,6 @@
 #include "common/log.h"
+#include "common/strutil.h"
 
-#include <glib.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -90,25 +90,26 @@ void gsm_log(enum gsm_log_level level, const char *tag, const char *fmt, ...)
     pthread_mutex_unlock(&g_log_lock);
 }
 
-static void append_log_string(GString *line, const char *value)
+#if GSM2SIP_ENABLE_SMS
+static void append_log_string(struct gsm_strbuf *line, const char *value)
 {
-    g_string_append_c(line, '"');
+    gsm_strbuf_append_c(line, '"');
     for (const unsigned char *p = (const unsigned char *)value; *p; ++p) {
         switch (*p) {
-        case '\n': g_string_append(line, "\\n"); break;
-        case '\r': g_string_append(line, "\\r"); break;
-        case '\t': g_string_append(line, "\\t"); break;
-        case '"':  g_string_append(line, "\\\""); break;
-        case '\\': g_string_append(line, "\\\\"); break;
+        case '\n': gsm_strbuf_append(line, "\\n"); break;
+        case '\r': gsm_strbuf_append(line, "\\r"); break;
+        case '\t': gsm_strbuf_append(line, "\\t"); break;
+        case '"':  gsm_strbuf_append(line, "\\\""); break;
+        case '\\': gsm_strbuf_append(line, "\\\\"); break;
         default:
             if (*p < 0x20 || *p == 0x7f)
-                g_string_append_printf(line, "\\x%02x", (unsigned int)*p);
+                gsm_strbuf_append_fmt(line, "\\x%02x", (unsigned int)*p);
             else
-                g_string_append_c(line, (char)*p);
+                gsm_strbuf_append_c(line, (char)*p);
             break;
         }
     }
-    g_string_append_c(line, '"');
+    gsm_strbuf_append_c(line, '"');
 }
 
 void gsm_log_sms(const char *event, const char *number, const char *sip_peer,
@@ -116,39 +117,19 @@ void gsm_log_sms(const char *event, const char *number, const char *sip_peer,
 {
     if (gsm_log_get_level() < GSM_LOG_INFO)
         return;
-    GString *line = g_string_new(event);
-    g_string_append(line, " number=");
-    append_log_string(line, number && *number ? number : "unknown");
+    struct gsm_strbuf line;
+    gsm_strbuf_init(&line);
+    gsm_strbuf_append(&line, event);
+    gsm_strbuf_append(&line, " number=");
+    append_log_string(&line, number && *number ? number : "unknown");
     if (sip_peer && *sip_peer) {
-        g_string_append(line, " sip_peer=");
-        append_log_string(line, sip_peer);
+        gsm_strbuf_append(&line, " sip_peer=");
+        append_log_string(&line, sip_peer);
     }
-    g_string_append(line, " text=");
-    append_log_string(line, body);
-    LOG_INF("sms", "%s", line->str);
-    g_string_free(line, TRUE);
+    gsm_strbuf_append(&line, " text=");
+    append_log_string(&line, body);
+    if (!line.failed && line.data)
+        LOG_INF("sms", "%s", line.data);
+    gsm_strbuf_free(&line);
 }
-
-void gsm_log_baresip_cb(uint32_t baresip_level, const char *msg)
-{
-    enum gsm_log_level lvl;
-    /* baresip enum log_level: 0=DEBUG, 1=INFO, 2=WARN, 3=ERROR */
-    switch (baresip_level) {
-    case 0:  lvl = GSM_LOG_DEBUG; break;
-    case 1:  lvl = GSM_LOG_INFO;  break;
-    case 2:  lvl = GSM_LOG_WARN;  break;
-    default: lvl = GSM_LOG_ERROR; break;
-    }
-
-    if (!msg || !*msg)
-        return;
-
-    /* Strip trailing newline if present */
-    size_t len = strlen(msg);
-    while (len > 0 && (msg[len - 1] == '\n' || msg[len - 1] == '\r'))
-        --len;
-    if (len == 0)
-        return;
-
-    gsm_log(lvl, "baresip", "%.*s", (int)len, msg);
-}
+#endif

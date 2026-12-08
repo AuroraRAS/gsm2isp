@@ -1,7 +1,6 @@
 #include "modem/sms_pdu.h"
 #include "common/strutil.h"
 
-#include <glib.h>
 #include <stdio.h>
 #include <string.h>
 #include <uchar.h>
@@ -39,8 +38,9 @@ static void decode_gsm7(const uint8_t *data, size_t bit, size_t count, char *out
             escaped = true;
             continue;
         }
-        gunichar cp = escaped && gsm7_extension[code] ? gsm7_extension[code] : gsm7[code];
-        out += g_unichar_to_utf8(cp == 0x1b ? ' ' : cp, out);
+        uint32_t cp = escaped && gsm7_extension[code] ? gsm7_extension[code] : gsm7[code];
+        size_t n = gsm_utf8_encode_cp(cp == 0x1b ? ' ' : (uint32_t)cp, out);
+        out += n;
         escaped = false;
     }
     *out = '\0';
@@ -69,7 +69,7 @@ static bool decode_address(const uint8_t *addr, uint8_t toa, size_t len, char *o
 static void decode_timestamp(const uint8_t *scts, char *out, size_t size)
 {
     unsigned int fields[7];
-    for (size_t i = 0; i < G_N_ELEMENTS(fields); ++i) {
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
         uint8_t octet = i == 6 ? scts[i] & ~8 : scts[i];
         unsigned int tens = octet & 0xf;
         unsigned int units = octet >> 4;
@@ -129,8 +129,8 @@ bool sms_pdu_decode_deliver(const char *hex, size_t tpdu_len, struct sms_deliver
         return false;
     len /= 2;
     for (size_t i = 0; i < len; ++i) {
-        int high = g_ascii_xdigit_value(hex[2 * i]);
-        int low = g_ascii_xdigit_value(hex[2 * i + 1]);
+        int high = gsm_hex_val(hex[2 * i]);
+        int low = gsm_hex_val(hex[2 * i + 1]);
         if (high < 0 || low < 0)
             return false;
         pdu[i] = (high << 4) | low;

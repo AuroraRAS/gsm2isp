@@ -32,21 +32,24 @@ struct mm_priv {
     MMObject *obj;
     MMModem *mm_modem;
     MMModem3gpp *mm_3gpp;
+#if GSM2SIP_ENABLE_VOICE
     MMModemVoice *mm_voice;
-    MMModemMessaging *mm_msg;
-
     GHashTable *calls;            /* path -> MMCall* */
     GHashTable *number_polls;     /* path -> struct mm_num_poll* */
+    bool dial_in_flight;
+    bool cancel_dial_pending;
+#endif
+#if GSM2SIP_ENABLE_SMS
+    MMModemMessaging *mm_msg;
     GHashTable *sms_seen;         /* path -> GINT_TO_POINTER(1) */
     GHashTable *sms_pending;      /* path -> MMSms* */
     GHashTable *sms_number_polls; /* path -> struct mm_sms_num_poll* */
-
-    bool dial_in_flight;
-    bool cancel_dial_pending;
+#endif
 
     struct modem_info info;
 };
 
+#if GSM2SIP_ENABLE_VOICE
 static enum modem_call_state map_mm_call_state(MMCallState st)
 {
     switch (st) {
@@ -83,6 +86,7 @@ static enum modem_call_dir map_mm_call_dir(MMCallDirection d)
     default:                         return MODEM_CALL_DIR_UNKNOWN;
     }
 }
+#endif
 
 static bool has_valid_number(const char *num)
 {
@@ -143,8 +147,16 @@ static void refresh_modem_info(struct mm_priv *p)
             gsm_strlcpy(info->operator_name, op, sizeof(info->operator_name));
     }
 
+#if GSM2SIP_ENABLE_VOICE
     info->has_voice = (p->mm_voice != NULL);
+#else
+    info->has_voice = false;
+#endif
+#if GSM2SIP_ENABLE_SMS
     info->has_messaging = (p->mm_msg != NULL);
+#else
+    info->has_messaging = false;
+#endif
 
     MMModemState mst = mm_modem_get_state(p->mm_modem);
     MMModemStateFailedReason freason = mm_modem_get_state_failed_reason(p->mm_modem);
@@ -256,6 +268,7 @@ static void on_mm_modem_notify(GObject *obj, GParamSpec *pspec, gpointer user_da
 
 /* ---- Voice Call Handling ---- */
 
+#if GSM2SIP_ENABLE_VOICE
 struct mm_num_poll {
     struct mm_priv *p;
     char path[128];
@@ -609,8 +622,11 @@ static void on_voice_call_deleted(MmGdbusModemVoice *voice, const gchar *path,
     }
 }
 
+#endif /* GSM2SIP_ENABLE_VOICE */
+
 /* ---- Messaging / SMS Handling ---- */
 
+#if GSM2SIP_ENABLE_SMS
 struct mm_sms_num_poll {
     struct mm_priv *p;
     MMSms *sms;
@@ -982,9 +998,11 @@ static void on_msg_deleted(MmGdbusModemMessaging *msg, const gchar *path,
         g_hash_table_remove(p->sms_pending, path);
     }
 }
+#endif /* GSM2SIP_ENABLE_SMS */
 
 /* ---- Modem Attachment & Discovery ---- */
 
+#if GSM2SIP_ENABLE_VOICE
 static void detach_voice(struct mm_priv *p)
 {
     p->dial_in_flight = false;
@@ -1003,7 +1021,9 @@ static void detach_voice(struct mm_priv *p)
         g_clear_object(&p->mm_voice);
     }
 }
+#endif
 
+#if GSM2SIP_ENABLE_SMS
 static void detach_messaging(struct mm_priv *p)
 {
     stop_all_sms_number_polls(p);
@@ -1023,11 +1043,16 @@ static void detach_messaging(struct mm_priv *p)
         g_clear_object(&p->mm_msg);
     }
 }
+#endif
 
 static void detach_modem(struct mm_priv *p)
 {
+#if GSM2SIP_ENABLE_VOICE
     detach_voice(p);
+#endif
+#if GSM2SIP_ENABLE_SMS
     detach_messaging(p);
+#endif
     if (p->mm_3gpp) {
         g_signal_handlers_disconnect_by_data(p->mm_3gpp, p);
         g_clear_object(&p->mm_3gpp);
@@ -1101,6 +1126,7 @@ static void bind_modem_interfaces(struct mm_priv *p)
         }
     }
 
+#if GSM2SIP_ENABLE_VOICE
     if (!p->mm_voice) {
         p->mm_voice = mm_object_get_modem_voice(p->obj);
         if (p->mm_voice) {
@@ -1111,7 +1137,9 @@ static void bind_modem_interfaces(struct mm_priv *p)
             list_voice_calls(p);
         }
     }
+#endif
 
+#if GSM2SIP_ENABLE_SMS
     if (!p->mm_msg) {
         p->mm_msg = mm_object_get_modem_messaging(p->obj);
         if (p->mm_msg) {
@@ -1122,6 +1150,7 @@ static void bind_modem_interfaces(struct mm_priv *p)
             list_messages(p);
         }
     }
+#endif
 }
 
 static void attach_modem_object(struct mm_priv *p, MMObject *obj)
@@ -1216,11 +1245,17 @@ static void on_mm_interface_removed(GDBusObjectManager *mgr, GDBusObject *gobj,
         on_mm_object_removed(mgr, gobj, p);
         return;
     }
+#if GSM2SIP_ENABLE_VOICE
     if ((void *)iface == p->mm_voice) {
         detach_voice(p);
-    } else if ((void *)iface == p->mm_msg) {
+    } else
+#endif
+#if GSM2SIP_ENABLE_SMS
+    if ((void *)iface == p->mm_msg) {
         detach_messaging(p);
-    } else if ((void *)iface == p->mm_3gpp) {
+    } else
+#endif
+    if ((void *)iface == p->mm_3gpp) {
         g_signal_handlers_disconnect_by_data(p->mm_3gpp, p);
         g_clear_object(&p->mm_3gpp);
     } else {
@@ -1241,6 +1276,7 @@ struct mm_op_req {
     void *tx_ctx;
 };
 
+#if GSM2SIP_ENABLE_VOICE
 static void emit_synthetic_call_fail(struct mm_priv *p, const char *number)
 {
     struct modem_call_event ev;
@@ -1451,7 +1487,9 @@ static gboolean glib_do_dtmf(gpointer data)
     free(req);
     return G_SOURCE_REMOVE;
 }
+#endif /* GSM2SIP_ENABLE_VOICE */
 
+#if GSM2SIP_ENABLE_SMS
 static void emit_sms_sent(struct mm_priv *p, void *tx_ctx, bool ok, const char *err)
 {
     struct modem_sms_result res;
@@ -1548,6 +1586,7 @@ static gboolean glib_do_sms_delete(gpointer data)
     free(req);
     return G_SOURCE_REMOVE;
 }
+#endif /* GSM2SIP_ENABLE_SMS */
 
 static gboolean glib_do_quit(gpointer data)
 {
@@ -1569,11 +1608,15 @@ static void *mm_thread_main(void *arg)
     p->loop = g_main_loop_new(p->ctx, FALSE);
     p->cancel = g_cancellable_new();
 
+#if GSM2SIP_ENABLE_VOICE
     p->calls = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
     p->number_polls = g_hash_table_new(g_str_hash, g_str_equal);
+#endif
+#if GSM2SIP_ENABLE_SMS
     p->sms_seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     p->sms_pending = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
     p->sms_number_polls = g_hash_table_new(g_str_hash, g_str_equal);
+#endif
 
     p->bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &err);
     if (!p->bus) {
@@ -1636,16 +1679,20 @@ cleanup:
         g_main_context_iteration(p->ctx, TRUE);
     g_clear_object(&p->cancel);
     g_clear_object(&p->bus);
+#if GSM2SIP_ENABLE_VOICE
     if (p->calls) g_hash_table_destroy(p->calls);
     if (p->number_polls) g_hash_table_destroy(p->number_polls);
+    p->calls = NULL;
+    p->number_polls = NULL;
+#endif
+#if GSM2SIP_ENABLE_SMS
     if (p->sms_seen) g_hash_table_destroy(p->sms_seen);
     if (p->sms_pending) g_hash_table_destroy(p->sms_pending);
     if (p->sms_number_polls) g_hash_table_destroy(p->sms_number_polls);
-    p->calls = NULL;
-    p->number_polls = NULL;
     p->sms_seen = NULL;
     p->sms_pending = NULL;
     p->sms_number_polls = NULL;
+#endif
 
     /* GDBus releases signal subscriptions on the subscribing context. */
     while (g_main_context_iteration(p->ctx, FALSE)) {}
@@ -1741,6 +1788,7 @@ static int enqueue_req(struct mm_priv *p, GSourceFunc fn, const char *s1,
     return 0;
 }
 
+#if GSM2SIP_ENABLE_VOICE
 static int mm_call_dial_impl(struct modem *m, const char *number)
 {
     return enqueue_req(m->priv, glib_do_dial, number, NULL, 0, NULL);
@@ -1765,7 +1813,9 @@ static int mm_call_dtmf_impl(struct modem *m, const char *call_id, char digit)
 {
     return enqueue_req(m->priv, glib_do_dtmf, call_id, NULL, digit, NULL);
 }
+#endif
 
+#if GSM2SIP_ENABLE_SMS
 static int mm_sms_send_impl(struct modem *m, const char *number,
                             const char *text, void *tx_ctx)
 {
@@ -1776,19 +1826,24 @@ static int mm_sms_delete_impl(struct modem *m, const char *sms_id)
 {
     return enqueue_req(m->priv, glib_do_sms_delete, sms_id, NULL, 0, NULL);
 }
+#endif
 
 static const struct modem_ops mm_ops = {
     .start          = mm_start,
     .stop           = mm_stop,
     .destroy        = mm_destroy_impl,
     .get_info       = mm_get_info_impl,
+#if GSM2SIP_ENABLE_VOICE
     .call_dial      = mm_call_dial_impl,
     .call_accept    = mm_call_accept_impl,
     .call_hangup    = mm_call_hangup_impl,
     .call_hangup_all = mm_call_hangup_all_impl,
     .call_send_dtmf = mm_call_dtmf_impl,
+#endif
+#if GSM2SIP_ENABLE_SMS
     .sms_send       = mm_sms_send_impl,
     .sms_delete     = mm_sms_delete_impl,
+#endif
 };
 
 struct modem *modem_mm_create(const struct gsm2sip_config *cfg,

@@ -1,10 +1,11 @@
 #define _GNU_SOURCE
 #include "modem/modem.h"
+#if GSM2SIP_ENABLE_SMS
 #include "modem/sms_pdu.h"
+#endif
 #include "common/log.h"
 #include "common/strutil.h"
 
-#include <glib.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -23,13 +24,17 @@
 #include <unistd.h>
 
 enum ser_cmd_type {
+#if GSM2SIP_ENABLE_VOICE
     SER_CMD_DIAL = 1,
     SER_CMD_ACCEPT,
     SER_CMD_HANGUP,
     SER_CMD_DTMF,
-    SER_CMD_SMS_SEND,
+#endif
+#if GSM2SIP_ENABLE_SMS
+    SER_CMD_SMS_SEND = 10,
     SER_CMD_SMS_DELETE,
     SER_CMD_READ_CMGR
+#endif
 };
 
 struct ser_cmd {
@@ -50,11 +55,16 @@ enum ser_charset {
 
 enum {
     SERIAL_LINE_CAPACITY = GSM_SMS_TEXT_CAPACITY * 4,
+#if GSM2SIP_ENABLE_VOICE
     CALL_CLCC_SETUP_GRACE_MS = 5000,
+#endif
+#if GSM2SIP_ENABLE_SMS
     SMS_ASSEMBLY_LIMIT = 32,
     SMS_ASSEMBLY_TIMEOUT_MS = 24 * 60 * 60 * 1000,
+#endif
 };
 
+#if GSM2SIP_ENABLE_SMS
 static const char sms_direct_notifications[] = "AT+CNMI=2,2,0,0,0";
 static const char sms_stored_notifications[] = "AT+CNMI=2,1,0,0,0";
 
@@ -62,11 +72,15 @@ struct sms_assembly {
     struct sms_assembly *next;
     long long created_ms;
     struct sms_deliver first;
-    GHashTable *storage_ids;
+    char **storage_ids;
+    size_t storage_id_count;
+    size_t storage_id_cap;
     unsigned int received;
     char *parts[];
 };
+#endif
 
+#if GSM2SIP_ENABLE_VOICE
 struct clcc_entry {
     int id;
     int dir;
@@ -75,6 +89,7 @@ struct clcc_entry {
     int mpty;
     char number[64];
 };
+#endif
 
 struct ser_priv {
     struct modem *parent;
@@ -94,14 +109,17 @@ struct ser_priv {
 
     struct modem_info info;
     enum ser_charset charset;
+#if GSM2SIP_ENABLE_SMS
     bool cmgs_ascii_addr;
     bool sms_pdu_supported;
     bool sms_pdu_mode;
     const char *sms_notifications;
     const char *sms_receive_notifications;
+#endif
     int cs_reg_stat;
     int eps_reg_stat;
 
+#if GSM2SIP_ENABLE_VOICE
     /* Active call tracking */
     bool call_active;
     bool call_emitted;
@@ -115,12 +133,15 @@ struct ser_priv {
     enum modem_call_state call_state;
     char call_number[64];
     int clcc_miss_count;
+#endif
 
+#if GSM2SIP_ENABLE_SMS
     /* Pending URC multi-line SMS (+CMT) */
     bool expect_cmt_body;
     char cmt_header[512];
     unsigned int sms_seq;
     struct sms_assembly *sms_assemblies;
+#endif
 
     /* SIM recovery & contention tracking */
     bool sim_ready_urc_seen;
@@ -141,10 +162,12 @@ struct ser_priv {
     bool at_finished;
     bool at_ok;
     bool at_prompt_seen;
+#if GSM2SIP_ENABLE_SMS
     bool at_cmgr_body;
     bool at_cmgr_pdu;
     bool at_cmgr_body_seen;
     char at_sms_text[SERIAL_LINE_CAPACITY];
+#endif
     char at_lines[32][512];
     int at_line_count;
 };
@@ -252,6 +275,7 @@ static void emit_state(struct ser_priv *p)
         p->parent->cbs.on_state_change(&snap, p->parent->cbs.userdata);
 }
 
+#if GSM2SIP_ENABLE_VOICE
 static void emit_call(struct ser_priv *p, enum modem_call_state st,
                       enum modem_call_reason reason)
 {
@@ -265,6 +289,7 @@ static void emit_call(struct ser_priv *p, enum modem_call_state st,
     if (p->parent->cbs.on_call_event)
         p->parent->cbs.on_call_event(&ev, p->parent->cbs.userdata);
 }
+#endif
 
 static void wake_worker(struct ser_priv *p)
 {
@@ -312,6 +337,7 @@ static bool decode_text_field(const struct ser_priv *p, const char *in,
     return gsm_strlcpy(out, in, out_sz) < out_sz;
 }
 
+#if GSM2SIP_ENABLE_VOICE
 static void decode_call_number(const struct ser_priv *p, const char *raw,
                                char *out, size_t size)
 {
@@ -321,7 +347,9 @@ static void decode_call_number(const struct ser_priv *p, const char *raw,
         return;
     gsm_normalize_number(raw, out, size);
 }
+#endif
 
+#if GSM2SIP_ENABLE_SMS
 static bool decode_sms_sender(const struct ser_priv *p, const char *raw,
                               char *out, size_t out_sz)
 {
@@ -337,6 +365,7 @@ static bool decode_sms_sender(const struct ser_priv *p, const char *raw,
         return gsm_strlcpy(out, decoded, out_sz) < out_sz;
     return false;
 }
+#endif
 
 static void parse_quoted_field(const char *s, char *out, size_t out_sz,
                                const char **next_out)
@@ -367,10 +396,33 @@ static void parse_quoted_field(const char *s, char *out, size_t out_sz,
         *next_out = s;
 }
 
+#if GSM2SIP_ENABLE_SMS
 static bool valid_sms_storage(const char *store)
 {
     return strlen(store) == 2 && store[0] >= 'A' && store[0] <= 'Z' &&
            store[1] >= 'A' && store[1] <= 'Z';
+}
+
+static void add_sms_storage_id(struct sms_assembly *sms, const char *id)
+{
+    if (!id || !*id || sms->storage_id_count >= 2U * UINT8_MAX)
+        return;
+    for (size_t i = 0; i < sms->storage_id_count; ++i) {
+        if (strcmp(sms->storage_ids[i], id) == 0)
+            return;
+    }
+    if (sms->storage_id_count >= sms->storage_id_cap) {
+        size_t ncap = sms->storage_id_cap ? sms->storage_id_cap * 2 : 8;
+        char **narr = realloc(sms->storage_ids, ncap * sizeof(*narr));
+        if (!narr)
+            return;
+        sms->storage_ids = narr;
+        sms->storage_id_cap = ncap;
+    }
+    char *copy = strdup(id);
+    if (!copy)
+        return;
+    sms->storage_ids[sms->storage_id_count++] = copy;
 }
 
 static void remove_sms_assembly(struct sms_assembly **link)
@@ -378,9 +430,11 @@ static void remove_sms_assembly(struct sms_assembly **link)
     struct sms_assembly *sms = *link;
     *link = sms->next;
     for (size_t i = 0; i < sms->first.total; ++i)
-        g_free(sms->parts[i]);
-    g_hash_table_destroy(sms->storage_ids);
-    g_free(sms);
+        free(sms->parts[i]);
+    for (size_t i = 0; i < sms->storage_id_count; ++i)
+        free(sms->storage_ids[i]);
+    free(sms->storage_ids);
+    free(sms);
 }
 
 static void expire_sms_assemblies(struct ser_priv *p, long long now)
@@ -427,10 +481,11 @@ static void receive_sms_part(struct ser_priv *p, const struct sms_deliver *part,
         link = NULL;
     }
     if (!link || !*link) {
-        struct sms_assembly *sms = g_malloc0(sizeof(*sms) + part->total * sizeof(sms->parts[0]));
+        struct sms_assembly *sms = calloc(1, sizeof(*sms) + part->total * sizeof(sms->parts[0]));
+        if (!sms)
+            return;
         sms->created_ms = now;
         sms->first = *part;
-        sms->storage_ids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
         sms->next = p->sms_assemblies;
         p->sms_assemblies = sms;
         expire_sms_assemblies(p, now);
@@ -438,37 +493,41 @@ static void receive_sms_part(struct ser_priv *p, const struct sms_deliver *part,
     }
 
     struct sms_assembly *sms = *link;
-    if (stored && g_hash_table_size(sms->storage_ids) < 2U * UINT8_MAX)
-        g_hash_table_add(sms->storage_ids, g_strdup(ev->sms_id));
+    if (stored)
+        add_sms_storage_id(sms, ev->sms_id);
     if (sms->parts[index])
         return;
-    sms->parts[index] = g_strdup(part->text);
+    sms->parts[index] = strdup(part->text);
+    if (!sms->parts[index])
+        return;
     if (index == 0)
         gsm_strlcpy(sms->first.timestamp, part->timestamp, sizeof(sms->first.timestamp));
     if (++sms->received != part->total)
         return;
 
-    GString *text = g_string_new(NULL);
+    struct gsm_strbuf text;
+    gsm_strbuf_init(&text);
     for (size_t i = 0; i < part->total; ++i)
-        g_string_append(text, sms->parts[i]);
-    ev->text = text->str;
-    gsm_strlcpy(ev->timestamp, sms->first.timestamp, sizeof(ev->timestamp));
+        gsm_strbuf_append(&text, sms->parts[i]);
 
     /* Keep every stored index with the SIP transaction until its delivery result. */
-    GString *ids = g_string_new(NULL);
-    GHashTableIter iter;
-    gpointer id;
-    g_hash_table_iter_init(&iter, sms->storage_ids);
-    while (g_hash_table_iter_next(&iter, &id, NULL)) {
-        if (ids->len)
-            g_string_append_c(ids, ',');
-        g_string_append(ids, id);
+    struct gsm_strbuf ids;
+    gsm_strbuf_init(&ids);
+    for (size_t i = 0; i < sms->storage_id_count; ++i) {
+        if (ids.len)
+            gsm_strbuf_append_c(&ids, ',');
+        gsm_strbuf_append(&ids, sms->storage_ids[i]);
     }
-    if (ids->len)
-        ev->sms_id = ids->str;
-    emit_serial_sms(p, ev);
-    g_string_free(ids, TRUE);
-    g_string_free(text, TRUE);
+
+    if (!text.failed && text.data && !ids.failed && ids.data) {
+        ev->text = text.data;
+        gsm_strlcpy(ev->timestamp, sms->first.timestamp, sizeof(ev->timestamp));
+        if (ids.len)
+            ev->sms_id = ids.data;
+        emit_serial_sms(p, ev);
+    }
+    gsm_strbuf_free(&ids);
+    gsm_strbuf_free(&text);
     remove_sms_assembly(link);
 }
 
@@ -532,6 +591,7 @@ static void receive_serial_sms(struct ser_priv *p, const char *id, const char *h
     ev.text = text;
     emit_serial_sms(p, &ev);
 }
+#endif
 
 static void update_reg_state(struct ser_priv *p, bool is_eps, int stat, bool allow_emit)
 {
@@ -598,6 +658,7 @@ static bool is_foreign_at_response(const char *line)
            strncmp(line, "+CLCC: (", 8) == 0;
 }
 
+#if GSM2SIP_ENABLE_VOICE
 static bool parse_clcc_line(const struct ser_priv *p, const char *line,
                             struct clcc_entry *out)
 {
@@ -699,9 +760,11 @@ static void apply_clcc_update(struct ser_priv *p, const struct clcc_entry *e,
         emit_call(p, new_st, MODEM_CALL_REASON_UNKNOWN);
     }
 }
+#endif
 
 static void handle_urc_line(struct ser_priv *p, const char *line)
 {
+#if GSM2SIP_ENABLE_SMS
     if (p->expect_cmt_body) {
         p->expect_cmt_body = false;
         char id[32];
@@ -709,7 +772,9 @@ static void handle_urc_line(struct ser_priv *p, const char *line)
         receive_serial_sms(p, id, p->cmt_header, line, false);
         return;
     }
+#endif
 
+#if GSM2SIP_ENABLE_VOICE
     if (strcmp(line, "RING") == 0 || strncmp(line, "+CRING:", 7) == 0) {
         if (!p->call_active) {
             if (strncmp(line, "+CRING:", 7) == 0 &&
@@ -795,7 +860,9 @@ static void handle_urc_line(struct ser_priv *p, const char *line)
         }
         return;
     }
+#endif
 
+#if GSM2SIP_ENABLE_SMS
     if (strncmp(line, "+CMT:", 5) == 0) {
         gsm_strlcpy(p->cmt_header, line + 5, sizeof(p->cmt_header));
         p->expect_cmt_body = true;
@@ -821,6 +888,7 @@ static void handle_urc_line(struct ser_priv *p, const char *line)
         }
         return;
     }
+#endif
 
     if (strncmp(line, "+CREG:", 6) == 0 || strncmp(line, "+CEREG:", 7) == 0) {
         bool is_eps = (strncmp(line, "+CEREG:", 7) == 0);
@@ -867,6 +935,7 @@ static void handle_urc_line(struct ser_priv *p, const char *line)
         warn_port_contention(p, line);
 }
 
+#if GSM2SIP_ENABLE_VOICE
 static bool is_call_final_result(const char *line)
 {
     return strcmp(line, "NO CARRIER") == 0 ||
@@ -874,6 +943,7 @@ static bool is_call_final_result(const char *line)
            strcmp(line, "NO ANSWER") == 0 ||
            strcmp(line, "NO DIALTONE") == 0;
 }
+#endif
 
 static bool is_unsolicited_line(const struct ser_priv *p, const char *line)
 {
@@ -886,14 +956,20 @@ static bool is_unsolicited_line(const struct ser_priv *p, const char *line)
     if (strncmp(line, "+CPIN:", 6) == 0)
         return !(p->at_cmd && strcmp(p->at_cmd, "AT+CPIN?") == 0);
 
-    if (strcmp(line, "RING") == 0 ||
+    if (
+#if GSM2SIP_ENABLE_VOICE
+        strcmp(line, "RING") == 0 ||
         strncmp(line, "+CRING:", 7) == 0 ||
         strncmp(line, "+CLIP:", 6) == 0 ||
         is_call_final_result(line) ||
         strncmp(line, "VOICE CALL: END", 15) == 0 ||
         strncmp(line, "^CEND:", 6) == 0 ||
+#endif
+#if GSM2SIP_ENABLE_SMS
         strncmp(line, "+CMT:", 5) == 0 ||
-        strncmp(line, "+CMTI:", 6) == 0) {
+        strncmp(line, "+CMTI:", 6) == 0 ||
+#endif
+        false) {
         return true;
     }
     return false;
@@ -913,18 +989,25 @@ static bool is_sms_prompt(const char *s)
 
 static void process_serial_line(struct ser_priv *p, const char *line)
 {
-    if (!*line && !p->expect_cmt_body && !p->at_cmgr_body)
+    if (!*line
+#if GSM2SIP_ENABLE_SMS
+        && !p->expect_cmt_body && !p->at_cmgr_body
+#endif
+    )
         return;
 
     LOG_DBG("serial", "<< %s", line);
 
+#if GSM2SIP_ENABLE_SMS
     /* Always deliver +CMT body line first */
     if (p->expect_cmt_body) {
         handle_urc_line(p, line);
         return;
     }
+#endif
 
     if (p->waiting_at && !p->at_finished) {
+#if GSM2SIP_ENABLE_SMS
         if (p->at_cmgr_body && p->at_cmgr_pdu && is_unsolicited_line(p, line)) {
             handle_urc_line(p, line);
             return;
@@ -935,6 +1018,7 @@ static void process_serial_line(struct ser_priv *p, const char *line)
             gsm_strlcpy(p->at_sms_text, line, sizeof(p->at_sms_text));
             return;
         }
+#endif
         if (p->wait_prompt && is_sms_prompt(line)) {
             p->at_prompt_seen = true;
             p->at_finished = true;
@@ -957,17 +1041,21 @@ static void process_serial_line(struct ser_priv *p, const char *line)
         }
         if (is_unsolicited_line(p, line)) {
             handle_urc_line(p, line);
+#if GSM2SIP_ENABLE_VOICE
             if (p->at_cmd &&
                 (strncmp(p->at_cmd, "ATD", 3) == 0 || strcmp(p->at_cmd, "ATA") == 0) &&
                 is_call_final_result(line)) {
                 p->at_ok = false;
                 p->at_finished = true;
             }
+#endif
             return;
         }
+#if GSM2SIP_ENABLE_SMS
         p->at_cmgr_body = strncmp(line, "+CMGR:", 6) == 0;
         size_t tpdu_len;
         p->at_cmgr_pdu = p->at_cmgr_body && parse_pdu_header(line + 6, true, &tpdu_len);
+#endif
         if (p->at_line_count < 32) {
             gsm_strlcpy(p->at_lines[p->at_line_count++], line,
                         sizeof(p->at_lines[0]));
@@ -996,9 +1084,15 @@ static void drain_serial_bytes(struct ser_priv *p, bool check_prompt)
                     LOG_WRN("serial", "discarded oversized modem line");
                     p->rxlen = 0;
                     p->rx_overflow = false;
+#if GSM2SIP_ENABLE_SMS
                     p->expect_cmt_body = false;
                     p->at_cmgr_body = false;
-                } else if (p->rxlen || p->expect_cmt_body || p->at_cmgr_body) {
+#endif
+                } else if (p->rxlen
+#if GSM2SIP_ENABLE_SMS
+                           || p->expect_cmt_body || p->at_cmgr_body
+#endif
+                ) {
                     p->rxbuf[p->rxlen] = '\0';
                     p->rxlen = 0;
                     process_serial_line(p, p->rxbuf);
@@ -1062,8 +1156,10 @@ static int run_at_cmd(struct ser_priv *p, const char *cmd, int timeout_ms,
     p->at_finished = false;
     p->at_ok = false;
     p->at_prompt_seen = false;
+#if GSM2SIP_ENABLE_SMS
     p->at_cmgr_body = false;
     p->at_cmgr_body_seen = false;
+#endif
     p->at_line_count = 0;
 
     if (cmd) {
@@ -1092,15 +1188,19 @@ static int run_at_cmd(struct ser_priv *p, const char *cmd, int timeout_ms,
             p->disconnected = true;
             break;
         }
+#if GSM2SIP_ENABLE_VOICE
         if (p->call_state == MODEM_CALL_TERMINATED && cmd &&
             (strncmp(cmd, "ATD", 3) == 0 || strcmp(cmd, "ATA") == 0))
             break;
+#endif
     }
 
     p->at_cmd = NULL;
     p->waiting_at = false;
     p->wait_prompt = false;
+#if GSM2SIP_ENABLE_SMS
     p->at_cmgr_body = false;
+#endif
 
     if (!p->at_finished) {
         LOG_WRN("serial", "AT timeout on '%s'", cmd ? cmd : "(payload)");
@@ -1111,6 +1211,7 @@ static int run_at_cmd(struct ser_priv *p, const char *cmd, int timeout_ms,
     return p->at_ok ? 0 : -1;
 }
 
+#if GSM2SIP_ENABLE_SMS
 static int set_sms_mode(struct ser_priv *p, bool pdu)
 {
     if (run_at_cmd(p, pdu ? "AT+CMGF=0" : "AT+CMGF=1", 1000, false) != 0)
@@ -1140,6 +1241,7 @@ static bool restore_sms_reception(struct ser_priv *p)
         LOG_WRN("serial", "could not restore direct SMS notifications");
     return true;
 }
+#endif
 
 static const char *first_non_echo_line(const struct ser_priv *p, const char *cmd)
 {
@@ -1239,16 +1341,24 @@ static bool configure_sim_and_network(struct ser_priv *p, bool emit_on_change)
 
     p->sim_reinit_pending = false;
     p->sim_ready_urc_seen = false;
+#if GSM2SIP_ENABLE_SMS
     while (p->sms_assemblies)
         remove_sms_assembly(&p->sms_assemblies);
+#endif
 
     /* Configure voice & SMS */
+#if GSM2SIP_ENABLE_VOICE
     run_at_cmd(p, "AT+CLIP=1", 1000, false);
     run_at_cmd(p, "AT+CRC=1", 1000, false);
+#endif
+#if GSM2SIP_ENABLE_SMS
     bool text_mode = set_sms_mode(p, false) == 0;
+#endif
 
     p->charset = CHARSET_GSM;
+#if GSM2SIP_ENABLE_SMS
     p->cmgs_ascii_addr = false;
+#endif
     if (run_at_cmd(p, "AT+CSCS=?", 1000, false) == 0) {
         const char *cscs_line = NULL;
         for (int i = 0; i < p->at_line_count; ++i) {
@@ -1274,6 +1384,7 @@ static bool configure_sim_and_network(struct ser_priv *p, bool emit_on_change)
         }
     }
 
+#if GSM2SIP_ENABLE_SMS
     if (text_mode && p->charset == CHARSET_UCS2) {
         if (run_at_cmd(p, "AT+CSMP=17,167,0,8", 1000, false) != 0 &&
             run_at_cmd(p, "AT+CSMP=17,167,0,25", 1000, false) != 0)
@@ -1292,6 +1403,9 @@ static bool configure_sim_and_network(struct ser_priv *p, bool emit_on_change)
             LOG_WRN("serial", "cannot configure incoming SMS notifications");
     }
     p->sms_receive_notifications = p->sms_notifications;
+#else
+    bool messaging = false;
+#endif
 
     if (p->parent->cfg.serial_init_cmd[0])
         run_at_cmd(p, p->parent->cfg.serial_init_cmd, 1500, false);
@@ -1355,8 +1469,8 @@ static void probe_modem_identity_and_sim(struct ser_priv *p)
     gsm_strlcpy(p->info.path_or_port, p->parent->cfg.serial_port,
                 sizeof(p->info.path_or_port));
     p->info.state = MODEM_STATE_INITIALIZING;
-    p->info.has_voice = true;
-    p->info.has_messaging = true;
+    p->info.has_voice = GSM2SIP_ENABLE_VOICE ? true : false;
+    p->info.has_messaging = GSM2SIP_ENABLE_SMS ? true : false;
     pthread_mutex_unlock(&p->lock);
 
     /* Basic AT sync */
@@ -1423,6 +1537,7 @@ static void probe_modem_identity_and_sim(struct ser_priv *p)
     p->last_sim_retry_ms = now_ms();
 }
 
+#if GSM2SIP_ENABLE_VOICE
 static void poll_clcc(struct ser_priv *p)
 {
     drain_serial_bytes(p, false);
@@ -1494,7 +1609,9 @@ static void poll_clcc(struct ser_priv *p)
 
     apply_clcc_update(p, &last_entry, true);
 }
+#endif
 
+#if GSM2SIP_ENABLE_SMS
 static int select_sms_storage(struct ser_priv *p, const char *storage)
 {
     char cmd[24];
@@ -1648,9 +1765,11 @@ done:
     if (p->parent->cbs.on_sms_sent)
         p->parent->cbs.on_sms_sent(&res, p->parent->cbs.userdata);
 }
+#endif
 
 static void exec_cmd(struct ser_priv *p, struct ser_cmd *cmd)
 {
+#if GSM2SIP_ENABLE_VOICE
     if (cmd->type == SER_CMD_ACCEPT || cmd->type == SER_CMD_HANGUP ||
         cmd->type == SER_CMD_DTMF) {
         char id[32];
@@ -1658,8 +1777,10 @@ static void exec_cmd(struct ser_priv *p, struct ser_cmd *cmd)
         if (!p->call_active || (cmd->arg1[0] && strcmp(id, cmd->arg1) != 0))
             return;
     }
+#endif
 
     switch (cmd->type) {
+#if GSM2SIP_ENABLE_VOICE
     case SER_CMD_DIAL: {
         drain_serial_bytes(p, false);
         if (p->call_active) {
@@ -1750,6 +1871,8 @@ static void exec_cmd(struct ser_priv *p, struct ser_cmd *cmd)
         }
         break;
     }
+#endif
+#if GSM2SIP_ENABLE_SMS
     case SER_CMD_SMS_SEND:
         handle_sms_send_cmd(p, cmd);
         break;
@@ -1765,6 +1888,7 @@ static void exec_cmd(struct ser_priv *p, struct ser_cmd *cmd)
     case SER_CMD_READ_CMGR:
         handle_cmgr_cmd(p, cmd->arg1, cmd->idx);
         break;
+#endif
     }
 }
 
@@ -1813,7 +1937,11 @@ static void *serial_thread_main(void *arg)
             { .fd = p->fd,           .events = POLLIN },
             { .fd = p->wake_pipe[0], .events = POLLIN }
         };
+#if GSM2SIP_ENABLE_VOICE
         int timeout = p->ring_pending_emit ? 40 : (p->call_active ? 200 : 1000);
+#else
+        int timeout = 1000;
+#endif
         int pr = poll(pfds, 2, timeout);
         if (pr < 0) {
             if (errno == EINTR)
@@ -1835,8 +1963,11 @@ static void *serial_thread_main(void *arg)
         if (pfds[0].revents & POLLIN)
             drain_serial_bytes(p, false);
 
+#if GSM2SIP_ENABLE_SMS
         expire_sms_assemblies(p, now_ms());
+#endif
 
+#if GSM2SIP_ENABLE_VOICE
         if (p->ring_pending_emit && now_ms() - p->ring_seen_ms >= 150) {
             p->ring_pending_emit = false;
             if (p->call_active) {
@@ -1848,6 +1979,7 @@ static void *serial_thread_main(void *arg)
                 }
             }
         }
+#endif
 
         struct ser_cmd *cmd;
         while (!p->stopping && !p->disconnected && (cmd = pop_cmd(p)) != NULL) {
@@ -1855,7 +1987,11 @@ static void *serial_thread_main(void *arg)
             free(cmd);
         }
 
-        if (!p->stopping && !p->disconnected && !p->call_active) {
+        if (!p->stopping && !p->disconnected
+#if GSM2SIP_ENABLE_VOICE
+            && !p->call_active
+#endif
+        ) {
             pthread_mutex_lock(&p->lock);
             enum modem_state cur_state = p->info.state;
             pthread_mutex_unlock(&p->lock);
@@ -1868,6 +2004,7 @@ static void *serial_thread_main(void *arg)
             }
         }
 
+#if GSM2SIP_ENABLE_VOICE
         if (!p->stopping && !p->disconnected && p->call_active && !p->ring_pending_emit) {
             long long clcc_interval = (p->call_dir == MODEM_CALL_DIR_INCOMING && !p->call_number[0])
                 ? 250 : 350;
@@ -1877,6 +2014,7 @@ static void *serial_thread_main(void *arg)
                 poll_clcc(p);
             }
         }
+#endif
     }
 
     if (p->disconnected) {
@@ -1889,12 +2027,14 @@ static void *serial_thread_main(void *arg)
 
         struct ser_cmd *cmd;
         while ((cmd = pop_cmd(p))) {
+#if GSM2SIP_ENABLE_SMS
             if (cmd->type == SER_CMD_SMS_SEND && p->parent->cbs.on_sms_sent) {
                 struct modem_sms_result res = {
                     .tx_ctx = cmd->tx_ctx, .error_msg = "serial port disconnected"
                 };
                 p->parent->cbs.on_sms_sent(&res, p->parent->cbs.userdata);
             }
+#endif
             free(cmd);
         }
     }
@@ -1977,8 +2117,10 @@ static void serial_destroy_impl(struct modem *m)
         return;
     struct ser_priv *p = m->priv;
     if (p) {
+#if GSM2SIP_ENABLE_SMS
         while (p->sms_assemblies)
             remove_sms_assembly(&p->sms_assemblies);
+#endif
         pthread_cond_destroy(&p->init_cond);
         pthread_mutex_destroy(&p->lock);
         free(p);
@@ -2014,6 +2156,7 @@ static int queue_simple(struct modem *m, enum ser_cmd_type t,
     return push_cmd(p, cmd);
 }
 
+#if GSM2SIP_ENABLE_VOICE
 static int serial_dial_impl(struct modem *m, const char *number)
 {
     return queue_simple(m, SER_CMD_DIAL, number, NULL, 0, NULL);
@@ -2038,7 +2181,9 @@ static int serial_dtmf_impl(struct modem *m, const char *call_id, char digit)
 {
     return queue_simple(m, SER_CMD_DTMF, call_id, NULL, digit, NULL);
 }
+#endif
 
+#if GSM2SIP_ENABLE_SMS
 static int serial_sms_send_impl(struct modem *m, const char *number,
                                 const char *text, void *tx_ctx)
 {
@@ -2069,19 +2214,24 @@ static int serial_sms_delete_impl(struct modem *m, const char *sms_id)
     } while (next);
     return err;
 }
+#endif
 
 static const struct modem_ops serial_ops = {
     .start           = serial_start,
     .stop            = serial_stop,
     .destroy         = serial_destroy_impl,
     .get_info        = serial_get_info_impl,
+#if GSM2SIP_ENABLE_VOICE
     .call_dial       = serial_dial_impl,
     .call_accept     = serial_accept_impl,
     .call_hangup     = serial_hangup_impl,
     .call_hangup_all = serial_hangup_all_impl,
     .call_send_dtmf  = serial_dtmf_impl,
+#endif
+#if GSM2SIP_ENABLE_SMS
     .sms_send        = serial_sms_send_impl,
     .sms_delete      = serial_sms_delete_impl,
+#endif
 };
 
 struct modem *modem_serial_create(const struct gsm2sip_config *cfg,

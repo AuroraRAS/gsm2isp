@@ -1,6 +1,8 @@
 #ifndef GSM2SIP_COMMON_LOG_H
 #define GSM2SIP_COMMON_LOG_H
 
+#include "common/build_config.h"
+
 #include <stdint.h>
 
 enum gsm_log_level {
@@ -32,15 +34,11 @@ int gsm_log_parse_level(const char *str, enum gsm_log_level *out);
 void gsm_log(enum gsm_log_level level, const char *tag, const char *fmt, ...)
     __attribute__((format(printf, 3, 4)));
 
+#if GSM2SIP_ENABLE_SMS
 /* Log SMS content as a single line, preserving UTF-8 and escaping controls. */
 void gsm_log_sms(const char *event, const char *number, const char *sip_peer,
                  const char *body);
-
-/**
- * Callback suitable for baresip's log_register_handler().
- * Note: baresip's enum log_level orders LEVEL_DEBUG=0..LEVEL_ERROR=3.
- */
-void gsm_log_baresip_cb(uint32_t baresip_level, const char *msg);
+#endif
 
 #define LOG_ERR(tag, fmt, ...) gsm_log(GSM_LOG_ERROR, (tag), fmt, ##__VA_ARGS__)
 #define LOG_WRN(tag, fmt, ...) gsm_log(GSM_LOG_WARN,  (tag), fmt, ##__VA_ARGS__)

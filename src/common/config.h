@@ -1,11 +1,14 @@
 #ifndef GSM2SIP_COMMON_CONFIG_H
 #define GSM2SIP_COMMON_CONFIG_H
 
+#include "common/build_config.h"
 #include "common/log.h"
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#define GSM_SMS_TEXT_CAPACITY 2048
 
 enum modem_backend_type {
     MODEM_BACKEND_AUTO = 0,

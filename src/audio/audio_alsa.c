@@ -73,6 +73,7 @@ static void resolve_alsa_device(const char *query, bool is_capture,
     gsm_strlcpy(out, query, out_sz);
 }
 
+#if GSM2SIP_HAVE_AUDIO_DIAG
 int audio_alsa_list(void)
 {
     int card = -1;
@@ -116,6 +117,7 @@ int audio_alsa_list(void)
     }
     return 0;
 }
+#endif
 
 struct alsa_stream_ctx {
     snd_pcm_t *pcm;

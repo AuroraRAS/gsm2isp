@@ -56,6 +56,43 @@ ctest --test-dir build --output-on-failure
 python3 tests/test_integration.py --simulator-only build/gsm2sip
 ```
 
+### Modular build & compile-time trimming
+
+The project is split into library-isolated CMake modules (`src/common`, `src/audio`, `src/modem`, `src/sip`, `src/bridge`, `src/diag`) so optional backends, external libraries, and service features can be trimmed at compile time (all `ON` by default):
+
+| CMake option | Default | Controls & external dependencies |
+| --- | --- | --- |
+| `GSM2SIP_ENABLE_MODEM_MM` | `ON` | ModemManager D-Bus backend (`ModemManager`, `mm-glib`, `glib-2.0`, `gio-2.0`) |
+| `GSM2SIP_ENABLE_MODEM_SERIAL` | `ON` | Direct POSIX AT serial port backend |
+| `GSM2SIP_ENABLE_MODEM_DUMMY` | `ON` | Dummy simulator modem and WAV voice playback |
+| `GSM2SIP_ENABLE_AUDIO_PULSE` | `ON` | PulseAudio / PipeWire-PA audio backend (`libpulse`, `libpulse-simple`) |
+| `GSM2SIP_ENABLE_AUDIO_ALSA` | `ON` | ALSA audio backend (`alsa`) |
+| `GSM2SIP_ENABLE_AUDIO_PIPEWIRE` | `ON` | Native PipeWire audio backend (runtime baresip `pipewire.so`) |
+| `GSM2SIP_ENABLE_VOICE` | `ON` | Bidirectional voice call and DTMF bridging |
+| `GSM2SIP_ENABLE_SMS` | `ON` | Bidirectional SMS forwarding (SIP MESSAGE, PDU/multipart) |
+| `GSM2SIP_ENABLE_SIP_REGISTRAR` | `ON` | Built-in local UDP SIP registrar (`--sip-account*`) |
+| `GSM2SIP_ENABLE_CALLER_ID_REFRESH` | `ON` | Mid-dialog SIP caller ID refresh (`UPDATE` / `re-INVITE`) |
+| `GSM2SIP_ENABLE_DIAGNOSTICS` | `ON` | `--list-audio`, `--test-audio`, and `--probe-modem` |
+
+At least one of `GSM2SIP_ENABLE_VOICE` or `GSM2SIP_ENABLE_SMS`, at least one modem backend, and (when voice is enabled) at least one audio backend must remain `ON`.
+
+Example trimmed builds:
+
+```bash
+# Serial + ALSA voice/SMS gateway (no GLib/ModemManager, PulseAudio, registrar, or diagnostics)
+cmake -B build -G Ninja \
+  -DGSM2SIP_ENABLE_MODEM_MM=OFF -DGSM2SIP_ENABLE_MODEM_DUMMY=OFF \
+  -DGSM2SIP_ENABLE_AUDIO_PULSE=OFF -DGSM2SIP_ENABLE_AUDIO_PIPEWIRE=OFF \
+  -DGSM2SIP_ENABLE_SIP_REGISTRAR=OFF -DGSM2SIP_ENABLE_DIAGNOSTICS=OFF \
+  -DGSM2SIP_ENABLE_CALLER_ID_REFRESH=OFF
+
+# Minimal SMS-only serial gateway (no audio libraries, no GLib)
+cmake -B build -G Ninja \
+  -DGSM2SIP_ENABLE_VOICE=OFF -DGSM2SIP_ENABLE_MODEM_MM=OFF \
+  -DGSM2SIP_ENABLE_MODEM_DUMMY=OFF -DGSM2SIP_ENABLE_SIP_REGISTRAR=OFF \
+  -DGSM2SIP_ENABLE_DIAGNOSTICS=OFF
+```
+
 ## Diagnostics & Usage
 
 ### Communication logs

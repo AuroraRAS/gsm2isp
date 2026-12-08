@@ -274,6 +274,7 @@ static bool resolve_pa_device(const char *query, bool is_capture,
     return false;
 }
 
+#if GSM2SIP_HAVE_AUDIO_DIAG
 int audio_pulse_list(void)
 {
     struct pa_dev_entry *sinks = NULL, *sources = NULL;
@@ -303,6 +304,7 @@ int audio_pulse_list(void)
     }
     return 0;
 }
+#endif
 
 struct pulse_stream_ctx {
     pa_simple *pa;

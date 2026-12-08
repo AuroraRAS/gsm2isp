@@ -19,6 +19,7 @@ const char *modem_state_str(enum modem_state st)
     }
 }
 
+#if GSM2SIP_ENABLE_VOICE
 const char *modem_call_state_str(enum modem_call_state st)
 {
     switch (st) {
@@ -32,10 +33,23 @@ const char *modem_call_state_str(enum modem_call_state st)
     default:                     return "unknown";
     }
 }
+#endif
 
 bool modem_state_is_operational(enum modem_state st)
 {
     return st == MODEM_STATE_READY || st == MODEM_STATE_REGISTERED;
+}
+
+static int start_backend(struct modem *m, struct modem **out)
+{
+    if (!m)
+        return -1;
+    if (m->ops->start(m) != 0) {
+        m->ops->destroy(m);
+        return -1;
+    }
+    *out = m;
+    return 0;
 }
 
 int modem_create(const struct gsm2sip_config *cfg,
@@ -47,52 +61,45 @@ int modem_create(const struct gsm2sip_config *cfg,
     *out = NULL;
 
     if (cfg->modem_backend == MODEM_BACKEND_DUMMY) {
-        struct modem *m = modem_dummy_create(cfg, cbs);
-        if (!m)
-            return -1;
-        if (m->ops->start(m) != 0) {
-            m->ops->destroy(m);
-            return -1;
-        }
-        *out = m;
-        return 0;
+#if GSM2SIP_ENABLE_MODEM_DUMMY
+        return start_backend(modem_dummy_create(cfg, cbs), out);
+#else
+        LOG_ERR("modem", "dummy modem backend is not enabled in this build");
+        return -1;
+#endif
     }
 
     if (cfg->modem_backend == MODEM_BACKEND_SERIAL) {
+#if GSM2SIP_ENABLE_MODEM_SERIAL
         if (cfg->serial_port[0] == '\0') {
             LOG_ERR("modem", "serial backend selected but --serial-port is not set");
             return -1;
         }
-        struct modem *m = modem_serial_create(cfg, cbs);
-        if (!m)
-            return -1;
-        if (m->ops->start(m) != 0) {
-            m->ops->destroy(m);
-            return -1;
-        }
-        *out = m;
-        return 0;
+        return start_backend(modem_serial_create(cfg, cbs), out);
+#else
+        LOG_ERR("modem", "serial modem backend is not enabled in this build");
+        return -1;
+#endif
     }
 
     if (cfg->modem_backend == MODEM_BACKEND_MM) {
-        struct modem *m = modem_mm_create(cfg, cbs);
-        if (!m)
-            return -1;
-        if (m->ops->start(m) != 0) {
-            m->ops->destroy(m);
-            return -1;
-        }
-        *out = m;
-        return 0;
+#if GSM2SIP_ENABLE_MODEM_MM
+        return start_backend(modem_mm_create(cfg, cbs), out);
+#else
+        LOG_ERR("modem", "ModemManager backend is not enabled in this build");
+        return -1;
+#endif
     }
 
     /* MODEM_BACKEND_AUTO: try ModemManager first, fallback to serial if configured */
+#if GSM2SIP_ENABLE_MODEM_MM
     struct modem *mm = modem_mm_create(cfg, cbs);
     if (mm) {
         int rc = mm->ops->start(mm);
         if (rc == 0) {
             struct modem_info info;
             mm->ops->get_info(mm, &info);
+#if GSM2SIP_ENABLE_MODEM_SERIAL
             if (info.path_or_port[0] != '\0' || cfg->serial_port[0] == '\0') {
                 *out = mm;
                 return 0;
@@ -101,31 +108,35 @@ int modem_create(const struct gsm2sip_config *cfg,
                     "ModemManager found no matching modem for '%s'; "
                     "falling back to serial port '%s'",
                     cfg->modem_id, cfg->serial_port);
+#else
+            *out = mm;
+            return 0;
+#endif
         } else {
+#if GSM2SIP_ENABLE_MODEM_SERIAL
             LOG_WRN("modem",
                     "ModemManager unavailable; %s",
                     cfg->serial_port[0]
                         ? "falling back to direct AT serial port"
                         : "no serial_port configured");
+#else
+            LOG_ERR("modem", "ModemManager unavailable");
+#endif
         }
         mm->ops->stop(mm);
         mm->ops->destroy(mm);
     }
+#endif
 
+#if GSM2SIP_ENABLE_MODEM_SERIAL
     if (cfg->serial_port[0] == '\0') {
         LOG_ERR("modem", "ModemManager failed and no --serial-port fallback specified");
         return -1;
     }
-
-    struct modem *ser = modem_serial_create(cfg, cbs);
-    if (!ser)
-        return -1;
-    if (ser->ops->start(ser) != 0) {
-        ser->ops->destroy(ser);
-        return -1;
-    }
-    *out = ser;
-    return 0;
+    return start_backend(modem_serial_create(cfg, cbs), out);
+#else
+    return -1;
+#endif
 }
 
 void modem_destroy(struct modem *m)
@@ -148,6 +159,7 @@ void modem_get_info(struct modem *m, struct modem_info *out)
         m->ops->get_info(m, out);
 }
 
+#if GSM2SIP_ENABLE_VOICE
 int modem_call_dial(struct modem *m, const char *number)
 {
     char normalized[64];
@@ -185,7 +197,9 @@ int modem_call_send_dtmf(struct modem *m, const char *call_id, char digit)
         return -1;
     return m->ops->call_send_dtmf(m, call_id, digit);
 }
+#endif
 
+#if GSM2SIP_ENABLE_SMS
 int modem_sms_send(struct modem *m, const char *number, const char *text, void *tx_ctx)
 {
     char normalized[64];
@@ -201,3 +215,4 @@ int modem_sms_delete(struct modem *m, const char *sms_id)
         return -1;
     return m->ops->sms_delete(m, sms_id);
 }
+#endif

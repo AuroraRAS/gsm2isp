@@ -3,8 +3,10 @@
 #include "common/strutil.h"
 
 #include <re.h>
-#include <glib.h>
+#include <re_sha.h>
 
+#include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/random.h>
 
@@ -30,6 +32,8 @@ struct binding {
 };
 
 struct nonce_count {
+    struct le le;
+    char key[NONCE_LENGTH + 1 + 128 + 1];
     uint64_t expires;
     uint32_t count;
 };
@@ -42,7 +46,8 @@ struct sip_registrar {
     char username[64];
     uint8_t ha1[MD5_SIZE];
     uint8_t nonce_key[32];
-    GHashTable *nonce_counts;
+    struct hash *nonce_counts;
+    size_t nonce_count_size;
     struct sa allowed_source;
     bool restrict_source;
     struct binding bindings[MAX_BINDINGS];
@@ -50,20 +55,40 @@ struct sip_registrar {
     struct tmr binding_expiry;
 };
 
+static bool is_ascii_digit(char c)
+{
+    return c >= '0' && c <= '9';
+}
+
+static bool is_ascii_xdigit(char c)
+{
+    return (c >= '0' && c <= '9') ||
+           (c >= 'a' && c <= 'f') ||
+           (c >= 'A' && c <= 'F');
+}
+
 static int make_nonce(const struct sip_registrar *r, const struct sa *source,
                       uint64_t issued, char nonce[NONCE_LENGTH + 1])
 {
+    static const char hex[] = "0123456789abcdef";
     char data[128];
     if (re_snprintf(data, sizeof(data), "%016llx:%J", (unsigned long long)issued, source) < 0)
         return EINVAL;
 
-    char *mac = g_compute_hmac_for_string(G_CHECKSUM_SHA256, r->nonce_key,
-                                          sizeof(r->nonce_key), data, -1);
-    if (!mac)
-        return ENOMEM;
+    uint8_t digest[SHA256_DIGEST_SIZE];
+    hmac_sha256(r->nonce_key, sizeof(r->nonce_key),
+                (const uint8_t *)data, strlen(data),
+                digest, sizeof(digest));
+
+    char mac[SHA256_DIGEST_SIZE * 2 + 1];
+    for (size_t i = 0; i < sizeof(digest); ++i) {
+        mac[i * 2] = hex[(digest[i] >> 4) & 0xf];
+        mac[i * 2 + 1] = hex[digest[i] & 0xf];
+    }
+    mac[sizeof(digest) * 2] = '\0';
+
     int n = re_snprintf(nonce, NONCE_LENGTH + 1, "%016llx%s",
                         (unsigned long long)issued, mac);
-    g_free(mac);
     return n == NONCE_LENGTH ? 0 : EINVAL;
 }
 
@@ -72,16 +97,54 @@ static bool is_hex(const struct pl *value)
     if (!pl_isset(value))
         return false;
     for (size_t i = 0; i < value->l; ++i) {
-        if (!g_ascii_isxdigit(value->p[i]))
+        if (!is_ascii_xdigit(value->p[i]))
             return false;
     }
     return true;
 }
 
-static gboolean nonce_count_expired(gpointer key, gpointer value, gpointer arg)
+static bool nonce_count_match(struct le *le, void *arg)
 {
-    const struct nonce_count *entry = value;
-    return entry->expires <= *(const uint64_t *)arg;
+    const struct nonce_count *entry = list_ledata(le);
+    return strcmp(entry->key, (const char *)arg) == 0;
+}
+
+static void prune_expired_nonce_counts(struct sip_registrar *r, uint64_t now)
+{
+    if (!r->nonce_counts)
+        return;
+    uint32_t bsize = hash_bsize(r->nonce_counts);
+    for (uint32_t i = 0; i < bsize; ++i) {
+        struct list *bucket = hash_list_idx(r->nonce_counts, i);
+        struct le *le, *tmp;
+        LIST_FOREACH_SAFE(bucket, le, tmp) {
+            struct nonce_count *entry = list_ledata(le);
+            if (entry->expires <= now) {
+                hash_unlink(le);
+                free(entry);
+                if (r->nonce_count_size > 0)
+                    --r->nonce_count_size;
+            }
+        }
+    }
+}
+
+static void clear_nonce_counts(struct sip_registrar *r)
+{
+    if (!r->nonce_counts)
+        return;
+    uint32_t bsize = hash_bsize(r->nonce_counts);
+    for (uint32_t i = 0; i < bsize; ++i) {
+        struct list *bucket = hash_list_idx(r->nonce_counts, i);
+        struct le *le, *tmp;
+        LIST_FOREACH_SAFE(bucket, le, tmp) {
+            struct nonce_count *entry = list_ledata(le);
+            hash_unlink(le);
+            free(entry);
+        }
+    }
+    r->nonce_count_size = 0;
+    r->nonce_counts = mem_deref(r->nonce_counts);
 }
 
 static int check_nonce_count(struct sip_registrar *r, const struct httpauth_digest_resp *resp,
@@ -95,19 +158,25 @@ static int check_nonce_count(struct sip_registrar *r, const struct httpauth_dige
     if (!nc)
         return EINVAL;
 
-    struct nonce_count *entry = g_hash_table_lookup(r->nonce_counts, key);
+    uint32_t h = hash_joaat_str(key);
+    struct le *le = hash_lookup(r->nonce_counts, h, nonce_count_match, key);
+    struct nonce_count *entry = list_ledata(le);
     if (entry) {
         if (nc <= entry->count)
             return EACCES;
     } else {
-        if (g_hash_table_size(r->nonce_counts) >= MAX_NONCE_COUNTS) {
-            g_hash_table_foreach_remove(r->nonce_counts, nonce_count_expired, &now);
-            if (g_hash_table_size(r->nonce_counts) >= MAX_NONCE_COUNTS)
+        if (r->nonce_count_size >= MAX_NONCE_COUNTS) {
+            prune_expired_nonce_counts(r, now);
+            if (r->nonce_count_size >= MAX_NONCE_COUNTS)
                 return EBUSY;
         }
-        entry = g_new(struct nonce_count, 1);
+        entry = calloc(1, sizeof(*entry));
+        if (!entry)
+            return ENOMEM;
+        gsm_strlcpy(entry->key, key, sizeof(entry->key));
         entry->expires = issued + NONCE_LIFETIME;
-        g_hash_table_insert(r->nonce_counts, g_strdup(key), entry);
+        hash_append(r->nonce_counts, h, &entry->le, entry);
+        ++r->nonce_count_size;
     }
     entry->count = nc;
     return 0;
@@ -171,7 +240,7 @@ static bool parse_expires(const struct pl *value, uint32_t *expires)
 
     uint32_t seconds = 0;
     for (size_t i = 0; i < number.l; ++i) {
-        if (!g_ascii_isdigit(number.p[i]))
+        if (!is_ascii_digit(number.p[i]))
             return false;
         if (seconds < MAX_EXPIRES)
             seconds = (seconds * 10) + (uint32_t)(number.p[i] - '0');
@@ -410,7 +479,9 @@ int sip_registrar_create(struct sip_registrar **out, struct sip *sip,
     if (!*password && !*allowed_ip)
         return EINVAL;
 
-    struct sip_registrar *r = g_new0(struct sip_registrar, 1);
+    struct sip_registrar *r = calloc(1, sizeof(*r));
+    if (!r)
+        return ENOMEM;
     tmr_init(&r->binding_expiry);
     r->sip = sip;
     r->registered = registered;
@@ -420,13 +491,15 @@ int sip_registrar_create(struct sip_registrar **out, struct sip *sip,
     int err = r->restrict_source ? sa_set_str(&r->allowed_source, allowed_ip, 0) : 0;
 
     if (!err && *password) {
-        r->nonce_counts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
-        ssize_t bytes;
-        do {
-            bytes = getrandom(r->nonce_key, sizeof(r->nonce_key), 0);
-        } while (bytes < 0 && errno == EINTR);
-        err = bytes == sizeof(r->nonce_key)
-            ? md5_printf(r->ha1, "%s:%s:%s", username, realm, password) : EIO;
+        err = hash_alloc(&r->nonce_counts, 512);
+        if (!err) {
+            ssize_t bytes;
+            do {
+                bytes = getrandom(r->nonce_key, sizeof(r->nonce_key), 0);
+            } while (bytes < 0 && errno == EINTR);
+            err = bytes == sizeof(r->nonce_key)
+                ? md5_printf(r->ha1, "%s:%s:%s", username, realm, password) : EIO;
+        }
     }
 
     if (!err)
@@ -449,8 +522,8 @@ void sip_registrar_destroy(struct sip_registrar *r)
         return;
     tmr_cancel(&r->binding_expiry);
     mem_deref(r->listener);
-    g_clear_pointer(&r->nonce_counts, g_hash_table_destroy);
-    g_free(r);
+    clear_nonce_counts(r);
+    free(r);
 }
 
 bool sip_registrar_allows(const struct sip_registrar *r, const struct sip_msg *msg)
