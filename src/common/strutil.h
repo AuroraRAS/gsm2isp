@@ -1,6 +1,8 @@
 #ifndef GSM2SIP_COMMON_STRUTIL_H
 #define GSM2SIP_COMMON_STRUTIL_H
 
+#include "common/build_config.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -36,6 +38,7 @@ int gsm_normalize_number(const char *raw, char *out, size_t out_sz);
 int gsm_extract_uri_number(const char *uri, const char *local_user,
                            char *out, size_t out_sz);
 
+#if GSM2SIP_ENABLE_SMS
 /**
  * Parse fallback body addressing for SMS when SIP MESSAGE targets the
  * gateway's own AOR rather than a phone-number user:
@@ -61,6 +64,7 @@ bool gsm_is_ascii_gsm(const char *s);
  * Returns 0 on success, -1 if buffer too small or invalid UTF-8.
  */
 int gsm_utf8_to_ucs2_hex(const char *utf8, char *hex_out, size_t hex_sz);
+#endif
 
 /**
  * Convert uppercase/lowercase UCS-2/UTF-16BE hex string back to UTF-8.
@@ -75,17 +79,18 @@ int gsm_ucs2_hex_to_utf8(const char *hex, char *utf8_out, size_t utf8_sz);
 int gsm_hex_val(char c);
 
 /**
+ * Encode a Unicode scalar value `cp` into `out[4]` as UTF-8.
+ * Returns the number of bytes written (1..4), or 0 if `cp` is invalid.
+ */
+size_t gsm_utf8_encode_cp(uint32_t cp, char out[4]);
+
+#if GSM2SIP_ENABLE_SMS
+/**
  * Validate `len` bytes of `str` as strict RFC 3629 UTF-8.
  * Rejects embedded NUL bytes, overlong encodings, UTF-16 surrogates,
  * truncated sequences, and code points above U+10FFFF.
  */
 bool gsm_utf8_validate(const char *str, size_t len);
-
-/**
- * Encode a Unicode scalar value `cp` into `out[4]` as UTF-8.
- * Returns the number of bytes written (1..4), or 0 if `cp` is invalid.
- */
-size_t gsm_utf8_encode_cp(uint32_t cp, char out[4]);
 
 /**
  * Simple growable NUL-terminated string buffer.
@@ -103,5 +108,6 @@ void gsm_strbuf_append_c(struct gsm_strbuf *sb, char c);
 void gsm_strbuf_append(struct gsm_strbuf *sb, const char *str);
 void gsm_strbuf_append_fmt(struct gsm_strbuf *sb, const char *fmt, ...)
     __attribute__((format(printf, 2, 3)));
+#endif
 
 #endif /* GSM2SIP_COMMON_STRUTIL_H */

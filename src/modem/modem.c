@@ -130,7 +130,11 @@ int modem_create(const struct gsm2sip_config *cfg,
 
 #if GSM2SIP_ENABLE_MODEM_SERIAL
     if (cfg->serial_port[0] == '\0') {
+#if GSM2SIP_ENABLE_MODEM_MM
         LOG_ERR("modem", "ModemManager failed and no --serial-port fallback specified");
+#else
+        LOG_ERR("modem", "auto modem selection requires --serial-port in this build");
+#endif
         return -1;
     }
     return start_backend(modem_serial_create(cfg, cbs), out);

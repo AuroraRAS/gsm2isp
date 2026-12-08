@@ -124,6 +124,7 @@ int gsm_extract_uri_number(const char *uri, const char *local_user,
     return gsm_normalize_number(raw, out, out_sz);
 }
 
+#if GSM2SIP_ENABLE_SMS
 int gsm_parse_sms_body_target(const char *body, char *num_out, size_t num_sz,
                               const char **text_out)
 {
@@ -191,14 +192,6 @@ bool gsm_is_ascii_gsm(const char *s)
             return false;
     }
     return true;
-}
-
-int gsm_hex_val(char c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    return -1;
 }
 
 static int emit_ucs2_unit(uint16_t u16, char *hex_out, size_t hex_sz, size_t *pos)
@@ -272,6 +265,15 @@ int gsm_utf8_to_ucs2_hex(const char *utf8, char *hex_out, size_t hex_sz)
 
     hex_out[pos] = '\0';
     return 0;
+}
+#endif
+
+int gsm_hex_val(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
 }
 
 size_t gsm_utf8_encode_cp(uint32_t cp, char out[4])
@@ -360,6 +362,7 @@ int gsm_ucs2_hex_to_utf8(const char *hex, char *utf8_out, size_t utf8_sz)
     return 0;
 }
 
+#if GSM2SIP_ENABLE_SMS
 bool gsm_utf8_validate(const char *str, size_t len)
 {
     if (!str)
@@ -510,3 +513,4 @@ void gsm_strbuf_append_fmt(struct gsm_strbuf *sb, const char *fmt, ...)
     va_end(ap);
     sb->len += (size_t)needed;
 }
+#endif

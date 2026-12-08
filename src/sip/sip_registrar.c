@@ -45,7 +45,7 @@ struct sip_registrar {
     void *arg;
     char username[64];
     uint8_t ha1[MD5_SIZE];
-    uint8_t nonce_key[32];
+    struct hmac *nonce_mac;
     struct hash *nonce_counts;
     size_t nonce_count_size;
     struct sa allowed_source;
@@ -76,9 +76,10 @@ static int make_nonce(const struct sip_registrar *r, const struct sa *source,
         return EINVAL;
 
     uint8_t digest[SHA256_DIGEST_SIZE];
-    hmac_sha256(r->nonce_key, sizeof(r->nonce_key),
-                (const uint8_t *)data, strlen(data),
-                digest, sizeof(digest));
+    int err = hmac_digest(r->nonce_mac, digest, sizeof(digest),
+                          (const uint8_t *)data, strlen(data));
+    if (err)
+        return err;
 
     char mac[SHA256_DIGEST_SIZE * 2 + 1];
     for (size_t i = 0; i < sizeof(digest); ++i) {
@@ -493,13 +494,17 @@ int sip_registrar_create(struct sip_registrar **out, struct sip *sip,
     if (!err && *password) {
         err = hash_alloc(&r->nonce_counts, 512);
         if (!err) {
+            uint8_t nonce_key[32];
             ssize_t bytes;
             do {
-                bytes = getrandom(r->nonce_key, sizeof(r->nonce_key), 0);
+                bytes = getrandom(nonce_key, sizeof(nonce_key), 0);
             } while (bytes < 0 && errno == EINTR);
-            err = bytes == sizeof(r->nonce_key)
-                ? md5_printf(r->ha1, "%s:%s:%s", username, realm, password) : EIO;
+            err = bytes == sizeof(nonce_key)
+                ? hmac_create(&r->nonce_mac, HMAC_HASH_SHA256, nonce_key, sizeof(nonce_key))
+                : EIO;
         }
+        if (!err)
+            err = md5_printf(r->ha1, "%s:%s:%s", username, realm, password);
     }
 
     if (!err)
@@ -522,6 +527,7 @@ void sip_registrar_destroy(struct sip_registrar *r)
         return;
     tmr_cancel(&r->binding_expiry);
     mem_deref(r->listener);
+    mem_deref(r->nonce_mac);
     clear_nonce_counts(r);
     free(r);
 }

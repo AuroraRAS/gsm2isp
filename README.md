@@ -72,9 +72,11 @@ The project is split into library-isolated CMake modules (`src/common`, `src/aud
 | `GSM2SIP_ENABLE_SMS` | `ON` | Bidirectional SMS forwarding (SIP MESSAGE, PDU/multipart) |
 | `GSM2SIP_ENABLE_SIP_REGISTRAR` | `ON` | Built-in local UDP SIP registrar (`--sip-account*`) |
 | `GSM2SIP_ENABLE_CALLER_ID_REFRESH` | `ON` | Mid-dialog SIP caller ID refresh (`UPDATE` / `re-INVITE`) |
-| `GSM2SIP_ENABLE_DIAGNOSTICS` | `ON` | `--list-audio`, `--test-audio`, and `--probe-modem` |
+| `GSM2SIP_ENABLE_DIAGNOSTICS` | `ON` | `--probe-modem` and, when ALSA or PulseAudio is enabled, `--list-audio` and `--test-audio` |
 
 At least one of `GSM2SIP_ENABLE_VOICE` or `GSM2SIP_ENABLE_SMS`, at least one modem backend, and (when voice is enabled) at least one audio backend must remain `ON`.
+
+The default modem selection is `auto` when ModemManager is enabled. Otherwise it uses `serial` when available and `dummy` when that is the only backend. A native PipeWire self-test uses PipeWire's PulseAudio-compatible server and requires the PulseAudio backend.
 
 Example trimmed builds:
 

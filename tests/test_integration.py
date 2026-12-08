@@ -29,6 +29,7 @@ import termios
 import threading
 import time
 import tty
+import wave
 
 
 def to_ucs2_hex(s: str) -> str:
@@ -672,12 +673,13 @@ class AtModemSimulator:
             self._reply(["OK"])
 
 
-def start_logged_process(cmd, stdin=None, env=None):
+def start_logged_process(cmd, stdin=None, env=None, cwd=None):
     logs = []
     proc = subprocess.Popen(
         cmd,
         stdin=stdin,
         env=env,
+        cwd=cwd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -739,6 +741,29 @@ def run_mm_no_sim_test(bin_path: str):
         if proc.poll() is None:
             proc.kill()
         ep.close()
+
+
+def run_serial_notification_framing_test(bin_path):
+    class NotificationModem(AtModemSimulator):
+        def _handle_at(self, cmd):
+            if cmd == "AT+CGMI":
+                self._reply(['+CMT: "+15551234567",,"26/12/08,10:00:00+00"',
+                             "OK", "Simulated Manufacturer", "OK"])
+            else:
+                super()._handle_at(cmd)
+
+    sim = NotificationModem()
+    try:
+        probe = subprocess.run(
+            [bin_path, "--probe-modem", "--modem-backend", "serial",
+             "--serial-port", sim.slave_path],
+            capture_output=True, text=True, timeout=10, check=True,
+        )
+        assert "Manufacturer : Simulated Manufacturer" in probe.stdout, probe.stdout
+        assert not any(cmd.startswith(("AT+CMGF", "AT+CNMI")) for cmd in sim.commands)
+        print("  -> PASS (voice-only serial probe ignores SMS notifications)")
+    finally:
+        sim.close()
 
 
 def run_pty_e2e_tests(bin_path: str, use_null_audio=False, ip="127.0.0.1"):
@@ -1261,7 +1286,20 @@ def run_passwordless_registration_test(bin_path):
         other.close()
 
 
-def run_dummy_test(bin_path):
+def write_dummy_voice_fixture(directory):
+    # Give the RTP tests a known silence-to-tone transition. The bundled
+    # playback file starts with audio and can change independently of the tests.
+    rate = 8000
+    tone = [int(10000 * math.sin(i * math.tau * 440 / rate))
+            for i in range(3 * rate)]
+    path = Path(directory) / "tests" / "voice.wav"
+    path.parent.mkdir()
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+        wav.writeframes(bytes(2 * rate) + struct.pack(f"<{len(tone)}h", *tone))
+
+
+def run_dummy_test(bin_path, voice_fixture_dir):
     print("Testing the dummy modem without cellular or audio hardware...")
     phone = MiniSipEndpoint(find_free_udp_port())
     sip_port = find_free_udp_port()
@@ -1271,7 +1309,7 @@ def run_dummy_test(bin_path):
         "--sip-listen", f"127.0.0.1:{sip_port}",
         "--sip-peer", f"sip:phone@127.0.0.1:{phone.port}",
         "--sip-from-host", "cellular.example.test",
-    ], stdin=subprocess.PIPE)
+    ], stdin=subprocess.PIPE, cwd=voice_fixture_dir)
 
     def command(line):
         process.stdin.write(line + "\n")
@@ -1300,7 +1338,7 @@ def run_dummy_test(bin_path):
         voice_peak, voice_rms = pcm_stats(samples_out[14400:])
         assert lead_rms < 50.0, f"Expected near-silent lead-in, got rms={lead_rms:.1f} peak={lead_peak}"
         assert voice_peak > 5000 and voice_rms > 1000.0, (
-            f"Expected voice.wav speech energy in SIP stream, got peak={voice_peak} rms={voice_rms:.1f}"
+            f"Expected WAV tone in SIP stream, got peak={voice_peak} rms={voice_rms:.1f}"
         )
 
         assert phone.send_bye(sip_port, answer, number)["first"].startswith("SIP/2.0 200 ")
@@ -1329,7 +1367,7 @@ def run_dummy_test(bin_path):
         in_voice_peak, in_voice_rms = pcm_stats(samples_in[14400:])
         assert in_lead_rms < 50.0, f"Expected rewound lead-in silence, got rms={in_lead_rms:.1f} peak={in_lead_peak}"
         assert in_voice_peak > 5000 and in_voice_rms > 1000.0, (
-            f"Expected voice.wav speech energy on incoming call, got peak={in_voice_peak} rms={in_voice_rms:.1f}"
+            f"Expected WAV tone on incoming call, got peak={in_voice_peak} rms={in_voice_rms:.1f}"
         )
 
         command("hangup")
@@ -1408,7 +1446,7 @@ def run_sip_connection_loss_test(bin_path):
             drain.join(timeout=2)
 
 
-def run_dummy_early_media_test(bin_path):
+def run_dummy_early_media_test(bin_path, voice_fixture_dir):
     print("Testing dummy voice stays silent during early media and plays on connect...")
     phone = MiniSipEndpoint(find_free_udp_port())
     phone.manual_invite_answer = True
@@ -1418,7 +1456,7 @@ def run_dummy_early_media_test(bin_path):
         "--audio-backend", "alsa", "--audio-in", "null", "--audio-out", "null",
         "--sip-listen", f"127.0.0.1:{sip_port}",
         "--sip-peer", f"sip:phone@127.0.0.1:{phone.port}",
-    ], stdin=subprocess.PIPE)
+    ], stdin=subprocess.PIPE, cwd=voice_fixture_dir)
 
     try:
         deadline = time.monotonic() + 3
@@ -1470,7 +1508,7 @@ def run_dummy_early_media_test(bin_path):
         voice_peak, voice_rms = pcm_stats(samples[14400:])
         assert lead_rms < 50.0, f"Expected voice.wav to start at 0s on connect, got rms={lead_rms:.1f} peak={lead_peak}"
         assert voice_peak > 5000 and voice_rms > 1000.0, (
-            f"Expected voice.wav speech after connect, got peak={voice_peak} rms={voice_rms:.1f}"
+            f"Expected WAV tone after connect, got peak={voice_peak} rms={voice_rms:.1f}"
         )
 
         process.stdin.write("hangup\n")
@@ -3545,17 +3583,24 @@ def main():
                         default=Path(__file__).resolve().parents[1] / "build/gsm2sip")
     parser.add_argument("--simulator-only", action="store_true",
                         help="skip the live modem check and use ALSA null audio")
+    parser.add_argument("--serial-voice-only", action="store_true",
+                        help="test an SMS-disabled serial build with diagnostics enabled")
     args = parser.parse_args()
     bin_path = str(args.binary.resolve())
+    if args.serial_voice_only:
+        run_serial_notification_framing_test(bin_path)
+        return
     if not args.simulator_only:
         run_mm_no_sim_test(bin_path)
     run_pty_e2e_tests(bin_path, use_null_audio=args.simulator_only)
     run_registration_test(bin_path)
     run_local_registration_test(bin_path)
     run_passwordless_registration_test(bin_path)
-    run_dummy_test(bin_path)
-    run_sip_connection_loss_test(bin_path)
-    run_dummy_early_media_test(bin_path)
+    with tempfile.TemporaryDirectory(prefix="gsm2sip-voice-") as voice_fixture_dir:
+        write_dummy_voice_fixture(voice_fixture_dir)
+        run_dummy_test(bin_path, voice_fixture_dir)
+        run_sip_connection_loss_test(bin_path)
+        run_dummy_early_media_test(bin_path, voice_fixture_dir)
     run_mm_mock_dbus_test(bin_path)
     run_caller_id_wait_test(bin_path)
     run_serial_volte_quirks_test(bin_path)

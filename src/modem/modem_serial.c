@@ -135,9 +135,9 @@ struct ser_priv {
     int clcc_miss_count;
 #endif
 
-#if GSM2SIP_ENABLE_SMS
     /* Pending URC multi-line SMS (+CMT) */
     bool expect_cmt_body;
+#if GSM2SIP_ENABLE_SMS
     char cmt_header[512];
     unsigned int sms_seq;
     struct sms_assembly *sms_assemblies;
@@ -764,15 +764,25 @@ static void apply_clcc_update(struct ser_priv *p, const struct clcc_entry *e,
 
 static void handle_urc_line(struct ser_priv *p, const char *line)
 {
-#if GSM2SIP_ENABLE_SMS
     if (p->expect_cmt_body) {
         p->expect_cmt_body = false;
+#if GSM2SIP_ENABLE_SMS
         char id[32];
         snprintf(id, sizeof(id), "cmt-%u", ++p->sms_seq);
         receive_serial_sms(p, id, p->cmt_header, line, false);
+#endif
         return;
     }
+
+    /* The modem can retain direct SMS notifications across gateway restarts.
+     * Consume the body even in voice-only builds so it cannot be parsed as AT. */
+    if (strncmp(line, "+CMT:", 5) == 0) {
+#if GSM2SIP_ENABLE_SMS
+        gsm_strlcpy(p->cmt_header, line + 5, sizeof(p->cmt_header));
 #endif
+        p->expect_cmt_body = true;
+        return;
+    }
 
 #if GSM2SIP_ENABLE_VOICE
     if (strcmp(line, "RING") == 0 || strncmp(line, "+CRING:", 7) == 0) {
@@ -862,14 +872,8 @@ static void handle_urc_line(struct ser_priv *p, const char *line)
     }
 #endif
 
-#if GSM2SIP_ENABLE_SMS
-    if (strncmp(line, "+CMT:", 5) == 0) {
-        gsm_strlcpy(p->cmt_header, line + 5, sizeof(p->cmt_header));
-        p->expect_cmt_body = true;
-        return;
-    }
-
     if (strncmp(line, "+CMTI:", 6) == 0) {
+#if GSM2SIP_ENABLE_SMS
         char storage[8];
         const char *comma;
         parse_quoted_field(line + 6, storage, sizeof(storage), &comma);
@@ -886,9 +890,9 @@ static void handle_urc_line(struct ser_priv *p, const char *line)
                 }
             }
         }
+#endif
         return;
     }
-#endif
 
     if (strncmp(line, "+CREG:", 6) == 0 || strncmp(line, "+CEREG:", 7) == 0) {
         bool is_eps = (strncmp(line, "+CEREG:", 7) == 0);
@@ -935,7 +939,6 @@ static void handle_urc_line(struct ser_priv *p, const char *line)
         warn_port_contention(p, line);
 }
 
-#if GSM2SIP_ENABLE_VOICE
 static bool is_call_final_result(const char *line)
 {
     return strcmp(line, "NO CARRIER") == 0 ||
@@ -943,7 +946,6 @@ static bool is_call_final_result(const char *line)
            strcmp(line, "NO ANSWER") == 0 ||
            strcmp(line, "NO DIALTONE") == 0;
 }
-#endif
 
 static bool is_unsolicited_line(const struct ser_priv *p, const char *line)
 {
@@ -956,23 +958,14 @@ static bool is_unsolicited_line(const struct ser_priv *p, const char *line)
     if (strncmp(line, "+CPIN:", 6) == 0)
         return !(p->at_cmd && strcmp(p->at_cmd, "AT+CPIN?") == 0);
 
-    if (
-#if GSM2SIP_ENABLE_VOICE
-        strcmp(line, "RING") == 0 ||
-        strncmp(line, "+CRING:", 7) == 0 ||
-        strncmp(line, "+CLIP:", 6) == 0 ||
-        is_call_final_result(line) ||
-        strncmp(line, "VOICE CALL: END", 15) == 0 ||
-        strncmp(line, "^CEND:", 6) == 0 ||
-#endif
-#if GSM2SIP_ENABLE_SMS
-        strncmp(line, "+CMT:", 5) == 0 ||
-        strncmp(line, "+CMTI:", 6) == 0 ||
-#endif
-        false) {
-        return true;
-    }
-    return false;
+    return strcmp(line, "RING") == 0 ||
+           strncmp(line, "+CRING:", 7) == 0 ||
+           strncmp(line, "+CLIP:", 6) == 0 ||
+           is_call_final_result(line) ||
+           strncmp(line, "VOICE CALL: END", 15) == 0 ||
+           strncmp(line, "^CEND:", 6) == 0 ||
+           strncmp(line, "+CMT:", 5) == 0 ||
+           strncmp(line, "+CMTI:", 6) == 0;
 }
 
 static bool is_sms_prompt(const char *s)
@@ -989,22 +982,20 @@ static bool is_sms_prompt(const char *s)
 
 static void process_serial_line(struct ser_priv *p, const char *line)
 {
-    if (!*line
+    if (!*line && !p->expect_cmt_body
 #if GSM2SIP_ENABLE_SMS
-        && !p->expect_cmt_body && !p->at_cmgr_body
+        && !p->at_cmgr_body
 #endif
     )
         return;
 
     LOG_DBG("serial", "<< %s", line);
 
-#if GSM2SIP_ENABLE_SMS
     /* Always deliver +CMT body line first */
     if (p->expect_cmt_body) {
         handle_urc_line(p, line);
         return;
     }
-#endif
 
     if (p->waiting_at && !p->at_finished) {
 #if GSM2SIP_ENABLE_SMS
@@ -1084,13 +1075,13 @@ static void drain_serial_bytes(struct ser_priv *p, bool check_prompt)
                     LOG_WRN("serial", "discarded oversized modem line");
                     p->rxlen = 0;
                     p->rx_overflow = false;
-#if GSM2SIP_ENABLE_SMS
                     p->expect_cmt_body = false;
+#if GSM2SIP_ENABLE_SMS
                     p->at_cmgr_body = false;
 #endif
-                } else if (p->rxlen
+                } else if (p->rxlen || p->expect_cmt_body
 #if GSM2SIP_ENABLE_SMS
-                           || p->expect_cmt_body || p->at_cmgr_body
+                           || p->at_cmgr_body
 #endif
                 ) {
                     p->rxbuf[p->rxlen] = '\0';
@@ -1105,7 +1096,8 @@ static void drain_serial_bytes(struct ser_priv *p, bool check_prompt)
         }
     }
 
-    if (check_prompt && p->wait_prompt && !p->at_finished && p->rxlen >= 1) {
+    if (check_prompt && p->wait_prompt && !p->at_finished &&
+        !p->expect_cmt_body && p->rxlen >= 1) {
         p->rxbuf[p->rxlen] = '\0';
         if (is_sms_prompt(p->rxbuf)) {
             LOG_DBG("serial", "<< >");

@@ -34,8 +34,10 @@ static void detect_baresip_module_path(char *out, size_t out_sz)
 void config_init_defaults(struct gsm2sip_config *cfg)
 {
     memset(cfg, 0, sizeof(*cfg));
-#if GSM2SIP_HAVE_MODEM_AUTO
+#if GSM2SIP_ENABLE_MODEM_MM
     cfg->modem_backend = MODEM_BACKEND_AUTO;
+#elif GSM2SIP_ENABLE_MODEM_SERIAL
+    cfg->modem_backend = MODEM_BACKEND_SERIAL;
 #elif GSM2SIP_ENABLE_MODEM_DUMMY
     cfg->modem_backend = MODEM_BACKEND_DUMMY;
 #endif
@@ -696,7 +698,7 @@ void config_print_usage(const char *progname)
         "      --no-auto-enable         Do not auto-enable DISABLED ModemManager modems\n"
 #endif
 #if GSM2SIP_ENABLE_MODEM_SERIAL
-        "      --serial-port DEV        AT serial port fallback (e.g. /dev/ttyUSB2)\n"
+        "      --serial-port DEV        Direct AT serial port (e.g. /dev/ttyUSB2)\n"
         "      --serial-baud RATE       Serial baud rate (default: 115200)\n"
         "      --serial-init-cmd CMD    Extra AT init command (e.g. AT+QPCMV=1)\n"
 #endif

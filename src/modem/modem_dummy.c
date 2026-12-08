@@ -14,6 +14,18 @@
 enum { ANSWER_DELAY_MS = 500 };
 #endif
 
+static const char stdin_commands[] =
+#if GSM2SIP_ENABLE_VOICE
+    "call NUMBER | hangup"
+#endif
+#if GSM2SIP_ENABLE_VOICE && GSM2SIP_ENABLE_SMS
+    " | "
+#endif
+#if GSM2SIP_ENABLE_SMS
+    "sms NUMBER TEXT"
+#endif
+    ;
+
 struct dummy_modem {
     struct re_fhs *input;
 #if GSM2SIP_ENABLE_VOICE
@@ -174,16 +186,8 @@ static void run_command(struct modem *m, char *line)
         return;
     }
 #endif
-    if (*command) {
-        LOG_WRN("dummy", "commands:"
-#if GSM2SIP_ENABLE_VOICE
-                " call NUMBER | hangup"
-#endif
-#if GSM2SIP_ENABLE_SMS
-                " | sms NUMBER TEXT"
-#endif
-        );
-    }
+    if (*command)
+        LOG_WRN("dummy", "commands: %s", stdin_commands);
 }
 
 static void finish_command(struct modem *m)
@@ -259,14 +263,7 @@ static int dummy_start(struct modem *m)
         if (err)
             LOG_WRN("dummy", "cannot watch stdin for simulated incoming events: %s", strerror(err));
         else
-            LOG_INF("dummy", "stdin commands:"
-#if GSM2SIP_ENABLE_VOICE
-                    " call NUMBER | hangup"
-#endif
-#if GSM2SIP_ENABLE_SMS
-                    " | sms NUMBER TEXT"
-#endif
-            );
+            LOG_INF("dummy", "stdin commands: %s", stdin_commands);
     }
     return 0;
 }

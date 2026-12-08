@@ -577,6 +577,9 @@ static void bridge_mq_handler(int id, void *data, void *arg)
 static void queue_modem_event(struct bridge *br, enum bridge_mq_id id,
                               const void *data, size_t size)
 {
+    if (!data)
+        return;
+
     size_t id_size = 0;
     size_t text_size = 0;
 #if GSM2SIP_ENABLE_SMS

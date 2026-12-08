@@ -72,6 +72,7 @@ static void test_uri_extraction(void)
                                   "gsm2sip", out, sizeof(out)) != 0);
 }
 
+#if GSM2SIP_ENABLE_SMS
 static void test_sms_body_target(void)
 {
     char num[64];
@@ -158,6 +159,7 @@ static void test_utf8_and_strbuf(void)
     gsm_strbuf_free(&sb);
     assert(sb.data == NULL && sb.len == 0 && sb.cap == 0);
 }
+#endif
 
 #if GSM2SIP_ENABLE_MODEM_SERIAL && GSM2SIP_ENABLE_SMS
 static void test_sms_pdu_decode(void)
@@ -278,6 +280,13 @@ static void test_config_parsing(void)
     assert(strcmp(cfg.sip_listen, "[::]:5060") == 0);
     assert(cfg.wait_caller_id == true);
     assert(cfg.wait_caller_id_timeout == 5000);
+#if GSM2SIP_ENABLE_MODEM_MM
+    assert(cfg.modem_backend == MODEM_BACKEND_AUTO);
+#elif GSM2SIP_ENABLE_MODEM_SERIAL
+    assert(cfg.modem_backend == MODEM_BACKEND_SERIAL);
+#else
+    assert(cfg.modem_backend == MODEM_BACKEND_DUMMY);
+#endif
 
 #if GSM2SIP_HAVE_MODEM_AUTO
     const char *cli_backend = "auto";
@@ -600,9 +609,11 @@ int main(void)
 {
     test_number_normalization();
     test_uri_extraction();
+#if GSM2SIP_ENABLE_SMS
     test_sms_body_target();
     test_ucs2_roundtrip();
     test_utf8_and_strbuf();
+#endif
 #if GSM2SIP_ENABLE_MODEM_SERIAL && GSM2SIP_ENABLE_SMS
     test_sms_pdu_decode();
 #endif
