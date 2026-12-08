@@ -1,0 +1,6 @@
+.agents
+.aws
+.codex
+/build/
+CMakeLists.txt.user
+__pycache__/

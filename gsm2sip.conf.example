@@ -1,0 +1,127 @@
+# gsm2sip example configuration file
+#
+# Copy to gsm2sip.conf, adjust the sample device and peer settings, then run
+# ./build/gsm2sip --config gsm2sip.conf (or -c gsm2sip.conf). Startup applies
+# built-in defaults, then the selected file, then command-line overrides.
+# The file is loaded only when selected at startup.
+#
+# Use one key = value per line. Keys are case-insensitive. Section headings
+# are optional labels, and repeated settings take their last value.
+# Lines starting with # or ; are comments. Use # for inline comments. A
+# semicolon inside an unquoted value is literal, as in sip_outbound below.
+# Use single or double quotes to preserve a # or surrounding spaces in a
+# value. Quotes can be followed by a # comment. Backslashes are literal.
+# Boolean values accept true/yes/on/1 and false/no/off/0, case-insensitively.
+# Well-formed assignments to unknown keys warn and are skipped. Malformed
+# assignments and invalid values for known keys stop startup.
+
+[modem]
+# auto tries ModemManager first, then a configured serial port.
+# Other choices are mm (modemmanager), serial (at), and dummy (simulation).
+modem_backend = auto
+
+# ModemManager index ("0"), full D-Bus path, IMEI, or "any".
+# The key modem is an alias for modem_id.
+modem_id = 0
+
+# Automatically enable ModemManager modem if it is in DISABLED state
+modem_auto_enable = true
+
+# Example AT serial port for serial mode or auto fallback. The built-in
+# default leaves the port empty. The baud rate must be a positive integer.
+serial_port = /dev/ttyUSB1
+serial_baud = 115200
+# Optional extra AT command executed after serial initialization.
+# serial_init_cmd = AT+QPCMV=1
+
+# Delete stored SMS after the SIP peer accepts the message
+delete_forwarded_sms = false
+
+[audio]
+# pulse (pulseaudio) uses PulseAudio or PipeWire's PulseAudio-compatible
+# server. Other choices are alsa and native pipewire (pw).
+audio_backend = pulse
+
+# Example device names. The built-in default is "default" for both.
+# Use a name or substring for PulseAudio/ALSA, or a node name for PipeWire.
+audio_in = ClearChat Pro USB
+audio_out = ClearChat Pro USB
+
+# The default is all (also mix or -1), which mixes capture or duplicates
+# playback. PulseAudio and ALSA also accept left (l), right (r), and indices
+# 0 to 31.
+# Native PipeWire uses the PipeWire graph for routing.
+audio_in_channel = 0
+audio_out_channel = left
+
+# Sample rate override in Hz (0 = follow negotiated SIP codec sample rate)
+audio_srate = 0
+
+[sip]
+# Local SIP address and port. [::] selects IPv4 and IPv6.
+sip_listen = [::]:5060
+
+# Gateway SIP address of record. Use brackets around IPv6 literals in SIP URIs.
+sip_aor = sip:gsm2sip@localhost
+# A quoted display name followed by an angle-bracketed URI is also accepted.
+# sip_aor = "Desk Gateway" <sip:gsm2sip@example.net>
+
+# Upstream SIP registrar credentials and optional outbound proxy.
+# Registration interval is in seconds. 0 disables upstream registration.
+# sip_auth_user = gsm2sip
+# sip_auth_pass = secret
+# sip_outbound = sip:pbx.example.com;transport=udp
+sip_regint = 0
+
+# Local account for phones that register with gsm2sip over UDP. Provide a
+# username and at least one of a password or an allowed IP. If both are set,
+# both checks apply. Usernames allow ASCII letters, digits, and _.+-.
+# sip_account = desk
+# sip_account_password = "replace-with-a-strong-password"
+# Use a bare IPv4 or IPv6 address for the IP restriction. Leave the password
+# empty for IP-only registration.
+# sip_account_ip = 192.168.1.50
+# sip_account_ip = 2001:db8::20
+
+# Example fixed destination for incoming GSM calls and SMS. It takes priority
+# over the most recently registered local phone. Leave it empty or comment
+# it out to use the registered phone. The built-in default is empty.
+sip_peer = sip:1001@192.168.1.50:5060
+# sip_peer = sip:1001@[2001:db8::20]:5060
+
+# Accept incoming SIP calls/messages addressed to any dialed number user
+sip_catchall = true
+
+# Use auto or a boolean value. When caller ID waiting is disabled, false uses
+# the gateway's SIP AOR as the forwarding identity.
+sip_from_caller = auto
+# Optional hostname or IP for forwarded calls and SMS.
+# An IPv6 literal is accepted with or without brackets.
+# Defaults to the modem IMEI (or "dummy"), then the SIP AOR host if needed.
+# sip_from_host = cellular.example.net
+
+# Require the GSM caller or sender number before forwarding. The gateway
+# logs an error and skips forwarding when it cannot obtain the number.
+wait_caller_id = true
+# Wait time in milliseconds. 0 disables the call timer and uses 5000 ms for
+# ModemManager SMS sender polling.
+wait_caller_id_timeout = 5000
+
+# Comma-separated baresip audio codecs
+sip_codecs = PCMU/8000/1,PCMA/8000/1
+
+# Optional baresip module directory. By default the gateway checks the
+# baresip/modules subdirectory of /usr/lib64, /usr/lib, /usr/local/lib, and
+# /usr/local/lib64 in that order, falling back to /usr/lib64/baresip/modules.
+# sip_module_path = /usr/lib64/baresip/modules
+
+# Prefix forwarded SMS text with "[+15551234567] "
+sms_prefix_sender = true
+
+# Send 183 Session Progress with early media after the initial 180 Ringing
+early_media = false
+
+[general]
+# error (err), warn (warning), info, or debug (dbg)
+# info logs call activity, SIP registration, and SMS content to stderr.
+log_level = info
