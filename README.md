@@ -24,7 +24,9 @@ With ModemManager modem `0` and the default PulseAudio devices, these two option
 
 On the phone, set the registrar or server to the gateway's LAN address and SIP port (5060 by default). Select UDP, enter `desk` as both the SIP username and authentication username, and use the configured password. On a fresh password-based registration, the registrar sends a `401 Unauthorized` Digest challenge with the server nonce. Baresip automatically sends an authenticated `REGISTER` to finish registration. Dial the cellular number as you would a SIP extension.
 
-With a local account enabled, new calls and SMS to the GSM modem must come from a registered device's UDP address and port. Devices can share the account. Incoming GSM calls and SMS go to the most recently registered or refreshed device when `sip_peer` is unset. If no phone is registered, the gateway holds incoming SMS in memory and forwards them in arrival order when a phone registers. An explicit `sip_peer` takes priority.
+With a local account enabled, new calls and SMS to the GSM modem must come from a registered device's UDP address and port. Devices can share the account. Incoming GSM calls and SMS go to the most recently registered or refreshed device when `sip_peer` is unset. An explicit `sip_peer` takes priority.
+
+When routing by registration and no phone is registered, the gateway lets an incoming GSM call keep ringing. As soon as a phone registers, the gateway forwards the call if it is still in progress, subject to the caller ID settings. If the call has ended and SMS support is enabled, the gateway puts a missed-call notification in the same in-memory queue as incoming SMS. It delivers the queued items in order as SIP `MESSAGE` requests after registration, using the configured caller ID settings.
 
 For a phone with a trusted fixed IP address, supply `--sip-account-ip` with the username and leave the password empty. Keep **Register** enabled on the phone and leave both authentication fields blank. If both a password and IP are configured, registration requires both checks. See [Configuration file](#configuration-file) for the equivalent file settings.
 

@@ -1114,6 +1114,20 @@ def run_local_registration_test(bin_path, ip="127.0.0.1"):
         sim.write_urc(f'+CMT: "{to_ucs2_hex("+18005550199")}","","26/12/06,00:10:00+00"')
         sim.write_urc(to_ucs2_hex(text))
 
+    def ring_while_offline(number):
+        sim.call_dir, sim.call_state = 1, 4
+        sim.call_num = to_ucs2_hex(number)
+        sim.write_urc("RING")
+        sim.write_urc(f'+CLIP: "{sim.call_num}",145')
+        wait_for_log(f"waiting for a SIP phone to register for GSM call number='{number}'")
+        assert not any(cmd in ("ATA", "AT+CHUP", "ATH") for cmd in sim.commands)
+
+    def wait_for_log(message):
+        deadline = time.monotonic() + 5
+        while not any(message in line for line in logs):
+            assert process.poll() is None and time.monotonic() < deadline, "".join(logs)
+            time.sleep(0.02)
+
     try:
         sim.wait_cmd("AT+CSQ")
         status(phone.send_message(sip_port, "12025550100", "Before registration"), 403)
@@ -1133,6 +1147,12 @@ def run_local_registration_test(bin_path, ip="127.0.0.1"):
                 raise AssertionError("gateway did not queue the SMS before registration")
             time.sleep(0.02)
 
+        missed_caller = "+18005550333"
+        ring_while_offline(missed_caller)
+        sim.call_state = None
+        sim.write_urc("NO CARRIER")
+        wait_for_log(f"queued missed-call SMS for GSM call number='{missed_caller}'")
+
         # The Contact advertises an address different from the phone's UDP source.
         contact = "Contact: <sip:desk@192.0.2.5:5060>;expires=300\r\n"
         status(phone.send_register(sip_port, "unknown", contact, "unknown-register", 1), 404)
@@ -1141,12 +1161,14 @@ def run_local_registration_test(bin_path, ip="127.0.0.1"):
         failed = authorize(challenge, "wrong")
         status(phone.send_register(sip_port, username, contact, "phone-register", 2, failed), 403)
         assert not phone.received_sip_messages
+        assert not phone.received_invites
         correct = authorize(challenge, password)
         accepted = phone.send_register(sip_port, username, contact, "phone-register", 3, correct)
         status(accepted, 200)
         assert accepted["headers"]["contact"] == "<sip:desk@192.0.2.5:5060>;expires=300"
 
-        for text, sender in zip(queued_texts, ("+18005550199", "+18005550222")):
+        queued_texts += ("Missed call",)
+        for text, sender in zip(queued_texts, ("+18005550199", "+18005550222", missed_caller)):
             sms = phone.wait_for(lambda p: p["first"].startswith("MESSAGE ")
                                  and p["headers"].get("x-gsm-sender") == sender)
             assert text in sms["body"], sms
@@ -1157,6 +1179,7 @@ def run_local_registration_test(bin_path, ip="127.0.0.1"):
         phone.auto_reply_sms = True
         assert all(text in pkt["body"]
                    for text, pkt in zip(queued_texts, phone.received_sip_messages))
+        assert not phone.received_invites
 
         status(phone.send_register(sip_port, username, contact, "replayed-register", 1, correct), 403)
 
@@ -1189,20 +1212,19 @@ def run_local_registration_test(bin_path, ip="127.0.0.1"):
         time.sleep(2)
         status(other.send_message(sip_port, "12025550100", "After expiry"), 403)
 
+        live_caller = "+18005550444"
+        phone.auto_answer_invite = True
+        ring_while_offline(live_caller)
+        assert not phone.received_invites
         status(phone.send_register(sip_port, username, contact, "phone-register", 6,
                                    authorize(challenge, password, nc=4)), 200)
+        invite = phone.wait_for(lambda p: p["first"].startswith("INVITE sip:desk@"))
+        assert f"<sip:{live_caller}@123456789012345>" in invite["headers"]["from"]
+        sim.wait_cmd("ATA")
         modem_sms("Incoming text to registered phone")
         sms = phone.wait_for(lambda p: p["first"].startswith("MESSAGE ")
                              and "Incoming text to registered phone" in p["body"])
         assert "<sip:+18005550199@123456789012345>" in sms["headers"]["from"]
-        phone.auto_answer_invite = True
-        sim.call_dir, sim.call_state = 1, 4
-        sim.call_num = to_ucs2_hex("+18005550199")
-        sim.write_urc("RING")
-        sim.write_urc(f'+CLIP: "{sim.call_num}",145')
-        invite = phone.wait_for(lambda p: p["first"].startswith("INVITE sip:desk@"))
-        assert "<sip:+18005550199@123456789012345>" in invite["headers"]["from"]
-        sim.wait_cmd("ATA")
         sim.call_state = None
         sim.write_urc("NO CARRIER")
         phone.wait_for(lambda p: p["first"].startswith("BYE "))
@@ -1215,13 +1237,15 @@ def run_local_registration_test(bin_path, ip="127.0.0.1"):
         for text in queued_texts:
             assert len({p["headers"]["call-id"] for p in phone.received_sip_messages
                         if text in p["body"]}) == 1
+        assert len({p["headers"]["call-id"] for p in phone.received_invites}) == 1
+        assert all(p["headers"].get("x-gsm-sender") != live_caller for p in phone.received_sip_messages)
         process.send_signal(signal.SIGINT)
         assert process.wait(timeout=5) == 0
         drain.join(timeout=2)
         for entry in ("registered SIP account 'desk'", "refreshed registration for SIP account 'desk'",
                       "SIP phone unregistered account 'desk'", "SIP registration expired for account 'desk'"):
             assert any(entry in line for line in logs), "".join(logs)
-        print("  -> PASS (Digest, registration lifecycle, calls, and queued SMS)")
+        print("  -> PASS (registration, queued SMS and missed calls, and live call forwarding)")
     except Exception:
         print("=== gsm2sip output on failure ===")
         print("".join(logs))

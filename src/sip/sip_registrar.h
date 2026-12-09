@@ -7,8 +7,8 @@ struct sip;
 struct sip_msg;
 struct sip_registrar;
 
-/* Called after a binding is registered or refreshed and its 200 OK is sent. */
-typedef void (sip_registrar_registered_h)(void *arg);
+/* Called after REGISTER succeeds, with whether a binding was available before it. */
+typedef void (sip_registrar_registered_h)(bool had_peer, void *arg);
 
 /* The registrar and its bindings are owned by the SIP event loop. */
 int sip_registrar_create(struct sip_registrar **out, struct sip *sip,

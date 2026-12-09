@@ -31,7 +31,7 @@ struct sip_ua_callbacks {
     void (*on_sms_delivered)(const char *sms_id, void *userdata);
 #endif
 #if GSM2SIP_ENABLE_SIP_REGISTRAR
-    void (*on_peer_registered)(void *userdata);
+    void (*on_peer_registered)(bool had_peer, void *userdata);
 #endif
     void (*on_exit)(void *userdata);
     void *userdata;

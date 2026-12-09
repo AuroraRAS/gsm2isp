@@ -26,6 +26,7 @@ enum bridge_call_phase {
     PHASE_IDLE = 0,
     PHASE_SIP_TO_GSM_DIALING,
     PHASE_GSM_WAITING_CALLER_ID,
+    PHASE_GSM_WAITING_SIP_PEER,
     PHASE_GSM_TO_SIP_RINGING,
     PHASE_ACTIVE,
     PHASE_HANGING_UP
@@ -228,21 +229,39 @@ static void caller_id_timeout_cb(void *arg)
     hangup_modem_leg(br);
 }
 
-static void initiate_incoming_sip_call(struct bridge *br, const char *call_id,
-                                       const char *raw_number)
+static void route_incoming_gsm_call(struct bridge *br, const char *target)
 {
-    gsm_strlcpy(br->modem_call_id, call_id, sizeof(br->modem_call_id));
-    gsm_normalize_number(raw_number, br->modem_call_number, sizeof(br->modem_call_number));
-    const char *target = sip_ua_peer(br->sip);
+#if GSM2SIP_ENABLE_SIP_REGISTRAR
+    if (!target && br->cfg.sip_account[0]) {
+        tmr_cancel(&br->caller_id_timeout);
+        br->phase = PHASE_GSM_WAITING_SIP_PEER;
+        LOG_INF("bridge", "waiting for a SIP phone to register for GSM call number='%s' id='%s'",
+                call_number(br), br->modem_call_id);
+        return;
+    }
+#endif
+    if (br->cfg.wait_caller_id && !br->modem_call_number[0]) {
+        br->phase = PHASE_GSM_WAITING_CALLER_ID;
+        LOG_INF("bridge",
+                "incoming GSM call '%s' has no caller ID yet; waiting before initiating SIP call",
+                br->modem_call_id);
+        if (br->cfg.wait_caller_id_timeout > 0) {
+            tmr_start(&br->caller_id_timeout, br->cfg.wait_caller_id_timeout,
+                      caller_id_timeout_cb, br);
+        }
+        return;
+    }
+
+    tmr_cancel(&br->caller_id_timeout);
     if (!target) {
         LOG_WRN("bridge", "incoming GSM call from '%s' has no SIP destination",
-                raw_number ? raw_number : "");
+                call_number(br));
         hangup_modem_leg(br);
         return;
     }
 
     struct call *sc = NULL;
-    if (sip_ua_place_call(br->sip, raw_number, target, &sc) != 0) {
+    if (sip_ua_place_call(br->sip, br->modem_call_number, target, &sc) != 0) {
         LOG_ERR("bridge", "failed to place SIP call to '%s'", target);
         hangup_modem_leg(br);
         return;
@@ -251,7 +270,47 @@ static void initiate_incoming_sip_call(struct bridge *br, const char *call_id,
     br->phase = PHASE_GSM_TO_SIP_RINGING;
     br->sip_call = sc;
     LOG_INF("bridge", "forwarding incoming GSM call number='%s' id='%s' to SIP peer='%s'",
-            call_number(br), call_id, target);
+            call_number(br), br->modem_call_id, target);
+}
+
+static void update_incoming_caller_id(struct bridge *br, const struct modem_call_event *ev,
+                                      const char *target)
+{
+    if (br->phase == PHASE_GSM_WAITING_SIP_PEER || br->phase == PHASE_GSM_WAITING_CALLER_ID) {
+        if (!br->modem_call_number[0])
+            gsm_normalize_number(ev->number, br->modem_call_number, sizeof(br->modem_call_number));
+        if (br->phase == PHASE_GSM_WAITING_CALLER_ID && br->modem_call_number[0]) {
+            LOG_INF("bridge", "caller ID '%s' retrieved for GSM call '%s'",
+                    br->modem_call_number, br->modem_call_id);
+            route_incoming_gsm_call(br, target);
+        }
+        return;
+    }
+#if GSM2SIP_HAVE_CALLER_ID_REFRESH
+    maybe_refresh_caller_identity(br, ev);
+#endif
+}
+
+static void finish_waiting_sip_call(struct bridge *br, const char *number)
+{
+#if GSM2SIP_ENABLE_SMS && GSM2SIP_ENABLE_SIP_REGISTRAR
+    if (!number[0] && br->cfg.wait_caller_id) {
+        LOG_WRN("bridge", "missing caller ID for missed GSM call '%s'", br->modem_call_id);
+    } else {
+        struct bridge_event *event = calloc(1, sizeof(*event));
+        if (event) {
+            event->id = MQ_MODEM_SMS_RX;
+            event->data.sms.text = number[0] ? "Missed call" : "Missed call from an unknown number";
+            gsm_strlcpy(event->data.sms.sender, number, sizeof(event->data.sms.sender));
+            list_append(&br->waiting_sms, &event->le, event);
+            LOG_INF("bridge", "queued missed-call SMS for GSM call number='%s' id='%s'",
+                    number[0] ? number : "unknown", br->modem_call_id);
+        } else {
+            LOG_ERR("bridge", "could not queue missed-call SMS for GSM call '%s'", br->modem_call_id);
+        }
+    }
+#endif
+    reset_call_state(br);
 }
 #endif
 
@@ -270,6 +329,12 @@ static void on_mq_modem_state(struct bridge *br, const struct modem_info *info)
 #if GSM2SIP_ENABLE_VOICE
     if ((!modem_state_is_operational(info->state) || !info->has_voice) &&
         br->phase != PHASE_IDLE) {
+        if (br->phase == PHASE_GSM_WAITING_SIP_PEER) {
+            LOG_WRN("bridge", "modem lost while waiting for a SIP phone on call '%s'",
+                    br->modem_call_id);
+            finish_waiting_sip_call(br, br->modem_call_number);
+            return;
+        }
         if (br->phase == PHASE_GSM_WAITING_CALLER_ID) {
             LOG_ERR("bridge",
                     "modem lost while waiting for caller ID on call '%s'; no SIP call sent",
@@ -288,29 +353,16 @@ static void on_mq_modem_state(struct bridge *br, const struct modem_info *info)
 }
 
 #if GSM2SIP_ENABLE_VOICE
-static void on_mq_modem_call(struct bridge *br, const struct modem_call_event *ev)
+static void on_mq_modem_call(struct bridge *br, const struct modem_call_event *ev,
+                             const char *target)
 {
     LOG_DBG("bridge", "modem call event: id='%s' num='%s' state=%s (bridge phase=%d)",
             ev->call_id, ev->number, modem_call_state_str(ev->state), (int)br->phase);
 
     if (ev->state == MODEM_CALL_RINGING_IN) {
         if (ev->call_id[0] && strcmp(br->modem_call_id, ev->call_id) == 0) {
-            if (br->phase == PHASE_HANGING_UP)
-                return;
-            if (br->phase == PHASE_GSM_WAITING_CALLER_ID) {
-                char normalized[64];
-                if (gsm_normalize_number(ev->number, normalized, sizeof(normalized)) == 0) {
-                    tmr_cancel(&br->caller_id_timeout);
-                    LOG_INF("bridge",
-                            "caller ID '%s' retrieved for GSM call '%s'; initiating SIP call",
-                            normalized, ev->call_id);
-                    initiate_incoming_sip_call(br, ev->call_id, normalized);
-                }
-                return;
-            }
-#if GSM2SIP_HAVE_CALLER_ID_REFRESH
-            maybe_refresh_caller_identity(br, ev);
-#endif
+            if (br->phase != PHASE_HANGING_UP)
+                update_incoming_caller_id(br, ev, target);
             return;
         }
 
@@ -325,22 +377,9 @@ static void on_mq_modem_call(struct bridge *br, const struct modem_call_event *e
             return;
         }
 
-        if (br->cfg.wait_caller_id && !has_num) {
-            br->phase = PHASE_GSM_WAITING_CALLER_ID;
-            br->sip_call = NULL;
-            gsm_strlcpy(br->modem_call_id, ev->call_id, sizeof(br->modem_call_id));
-            br->modem_call_number[0] = '\0';
-            LOG_INF("bridge",
-                    "incoming GSM call '%s' has no caller ID yet; waiting before initiating SIP call",
-                    ev->call_id);
-            if (br->cfg.wait_caller_id_timeout > 0) {
-                tmr_start(&br->caller_id_timeout, br->cfg.wait_caller_id_timeout,
-                          caller_id_timeout_cb, br);
-            }
-            return;
-        }
-
-        initiate_incoming_sip_call(br, ev->call_id, has_num ? normalized : ev->number);
+        gsm_strlcpy(br->modem_call_id, ev->call_id, sizeof(br->modem_call_id));
+        gsm_strlcpy(br->modem_call_number, normalized, sizeof(br->modem_call_number));
+        route_incoming_gsm_call(br, target);
         return;
     }
 
@@ -355,13 +394,13 @@ static void on_mq_modem_call(struct bridge *br, const struct modem_call_event *e
         gsm_strlcpy(br->modem_call_id, ev->call_id, sizeof(br->modem_call_id));
     }
     char normalized[64];
-    const char *number = call_number(br);
+    const char *number = br->modem_call_number;
     if (!br->modem_call_number[0] &&
         gsm_normalize_number(ev->number, normalized, sizeof(normalized)) == 0)
         number = normalized;
     if (ev->state == MODEM_CALL_TERMINATED) {
         LOG_INF("bridge", "GSM call ended number='%s' id='%s' reason='%s'",
-                number, ev->call_id, modem_end_reason(ev->reason));
+                number[0] ? number : "unknown", ev->call_id, modem_end_reason(ev->reason));
     }
     if (br->phase == PHASE_HANGING_UP) {
         if (ev->state == MODEM_CALL_TERMINATED)
@@ -378,23 +417,10 @@ static void on_mq_modem_call(struct bridge *br, const struct modem_call_event *e
     if (ev->state == MODEM_CALL_ACTIVE || ev->state == MODEM_CALL_HELD) {
         if (!br->modem_answered) {
             LOG_INF("bridge", "GSM call answered number='%s' id='%s'",
-                    number, ev->call_id);
+                    number[0] ? number : "unknown", ev->call_id);
         }
         br->modem_answered = true;
-        if (br->phase == PHASE_GSM_WAITING_CALLER_ID) {
-            char norm[64];
-            if (gsm_normalize_number(ev->number, norm, sizeof(norm)) == 0) {
-                tmr_cancel(&br->caller_id_timeout);
-                LOG_INF("bridge",
-                        "caller ID '%s' retrieved for GSM call '%s'; initiating SIP call",
-                        norm, ev->call_id);
-                initiate_incoming_sip_call(br, ev->call_id, norm);
-            }
-            return;
-        }
-#if GSM2SIP_HAVE_CALLER_ID_REFRESH
-        maybe_refresh_caller_identity(br, ev);
-#endif
+        update_incoming_caller_id(br, ev, target);
         if (br->phase == PHASE_GSM_TO_SIP_RINGING && br->sip_call &&
             sip_ua_call_is_established(br->sip_call))
             br->phase = PHASE_ACTIVE;
@@ -417,6 +443,10 @@ static void on_mq_modem_call(struct bridge *br, const struct modem_call_event *e
     }
 
     if (ev->state == MODEM_CALL_TERMINATED) {
+        if (br->phase == PHASE_GSM_WAITING_SIP_PEER) {
+            finish_waiting_sip_call(br, number);
+            return;
+        }
         if (br->phase == PHASE_GSM_WAITING_CALLER_ID) {
             LOG_ERR("bridge",
                     "incoming GSM call '%s' ended before caller ID could be retrieved; no SIP call sent",
@@ -478,7 +508,8 @@ static void forward_modem_sms(struct bridge *br, const char *target,
 }
 
 /* Return true when the event has moved to the queue awaiting registration. */
-static bool on_mq_modem_sms_rx(struct bridge *br, struct bridge_event *event)
+static bool on_mq_modem_sms_rx(struct bridge *br, struct bridge_event *event,
+                               const char *target)
 {
     if (br->shutting_down)
         return false;
@@ -495,7 +526,6 @@ static bool on_mq_modem_sms_rx(struct bridge *br, struct bridge_event *event)
         }
     }
 
-    const char *target = sip_ua_peer(br->sip);
     if (target) {
         forward_modem_sms(br, target, sms);
         return false;
@@ -532,11 +562,8 @@ static void on_mq_modem_sms_sent(struct bridge *br, const struct modem_sms_resul
 }
 #endif /* GSM2SIP_ENABLE_SMS */
 
-static void bridge_mq_handler(int id, void *data, void *arg)
+static void process_modem_events(struct bridge *br, bool awaiting_registration)
 {
-    (void)id;
-    (void)data;
-    struct bridge *br = arg;
     struct list events = LIST_INIT;
     pthread_mutex_lock(&br->event_lock);
     while (list_head(&br->events))
@@ -546,13 +573,14 @@ static void bridge_mq_handler(int id, void *data, void *arg)
 
     struct bridge_event *event;
     while ((event = list_ledata(list_head(&events)))) {
+        const char *target = awaiting_registration ? NULL : sip_ua_peer(br->sip);
         switch (event->id) {
         case MQ_MODEM_STATE:
             on_mq_modem_state(br, &event->data.info);
             break;
 #if GSM2SIP_ENABLE_VOICE
         case MQ_MODEM_CALL_EV:
-            on_mq_modem_call(br, &event->data.call);
+            on_mq_modem_call(br, &event->data.call, target);
             break;
         case MQ_MODEM_DTMF:
             on_mq_modem_dtmf(br, &event->data.dtmf);
@@ -560,7 +588,7 @@ static void bridge_mq_handler(int id, void *data, void *arg)
 #endif
 #if GSM2SIP_ENABLE_SMS
         case MQ_MODEM_SMS_RX:
-            if (on_mq_modem_sms_rx(br, event))
+            if (on_mq_modem_sms_rx(br, event, target))
                 continue;
             break;
         case MQ_MODEM_SMS_SENT:
@@ -570,6 +598,13 @@ static void bridge_mq_handler(int id, void *data, void *arg)
         }
         bridge_event_free(event);
     }
+}
+
+static void bridge_mq_handler(int id, void *data, void *arg)
+{
+    (void)id;
+    (void)data;
+    process_modem_events(arg, false);
 }
 
 /* ---- Modem Thread Callbacks (marshal to libre thread via mqueue) ---- */
@@ -794,24 +829,31 @@ static void cb_sip_exit(void *userdata)
 }
 
 #if GSM2SIP_ENABLE_SIP_REGISTRAR
-static void cb_sip_peer_registered(void *userdata)
+static void cb_sip_peer_registered(bool had_peer, void *userdata)
 {
-#if GSM2SIP_ENABLE_SMS
     struct bridge *br = userdata;
-    if (br->shutting_down || list_isempty(&br->waiting_sms))
+    if (br->shutting_down)
         return;
+
+    /* Handle queued modem events from before the phone became available. */
+    if (!had_peer && !br->cfg.sip_peer[0])
+        process_modem_events(br, true);
 
     const char *target = sip_ua_peer(br->sip);
     if (!target)
         return;
 
+#if GSM2SIP_ENABLE_VOICE
+    if (br->phase == PHASE_GSM_WAITING_SIP_PEER)
+        route_incoming_gsm_call(br, target);
+#endif
+
+#if GSM2SIP_ENABLE_SMS
     struct bridge_event *event;
     while ((event = list_ledata(list_head(&br->waiting_sms)))) {
         forward_modem_sms(br, target, &event->data.sms);
         bridge_event_free(event);
     }
-#else
-    (void)userdata;
 #endif
 }
 #endif

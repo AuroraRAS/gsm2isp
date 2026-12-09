@@ -445,6 +445,7 @@ static bool register_handler(const struct sip_msg *msg, void *arg)
         return true;
     }
 
+    bool had_peer = sip_registrar_peer(r) != NULL;
     bool registered = false;
     switch (update_binding(r, msg, &registered)) {
     case 200:
@@ -452,7 +453,7 @@ static bool register_handler(const struct sip_msg *msg, void *arg)
         err = sip_treplyf(NULL, NULL, r->sip, msg, false, 200, "OK",
                          "%HContent-Length: 0\r\n\r\n", print_bindings, r);
         if (!err && registered && r->registered)
-            r->registered(r->arg);
+            r->registered(had_peer, r->arg);
         break;
     case 400:
         LOG_WRN("registrar", "rejecting REGISTER for '%s' from %s: malformed headers (400)",
