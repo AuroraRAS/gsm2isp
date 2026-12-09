@@ -10,6 +10,7 @@ End-to-end integration tests for gsm2sip:
 """
 
 import argparse
+from calendar import timegm
 import errno
 import fcntl
 import hashlib
@@ -1258,6 +1259,100 @@ def run_local_registration_test(bin_path, ip="127.0.0.1"):
         phone.close()
         other.close()
         sim.close()
+
+
+def run_stale_registration_test(bin_path, ip="127.0.0.1"):
+    print(f"Testing calls to an unresponsive registered phone over {ip}...")
+    phone = MiniSipEndpoint(0, ip)
+    phone.manual_invite_answer = True
+    port = find_free_udp_port(ip)
+    process, logs, drain = start_logged_process([
+        bin_path, "--modem-backend", "dummy", "--audio-backend", "alsa",
+        "--audio-in", "null", "--audio-out", "null", "--log-level", "debug",
+        "--sip-listen", f"{phone.host}:{port}",
+        "--sip-account", "desk", "--sip-account-ip", ip,
+    ], stdin=subprocess.PIPE)
+
+    def wait_for_log(message, timeout=5):
+        deadline = time.monotonic() + timeout
+        while not any(message in line for line in logs):
+            assert process.poll() is None and time.monotonic() < deadline, message
+            time.sleep(0.02)
+
+    def register(cseq):
+        contact = f"Contact: <sip:desk@{phone.host}:{phone.port}>;expires=300\r\n"
+        response = phone.send_register(port, "desk", contact, "stale-registration", cseq)
+        assert response["first"].startswith("SIP/2.0 200 "), response
+
+    def command(text):
+        process.stdin.write(text + "\n")
+        process.stdin.flush()
+
+    def wait_for_invite(number, previous=None):
+        return phone.wait_for(lambda p: p["first"].startswith("INVITE ")
+                              and f"<sip:{number}@dummy>" in p["headers"]["from"]
+                              and p["headers"].get("call-id") != previous)
+
+    try:
+        wait_for_log("bridge running")
+        register(1)
+
+        for cseq, caller in enumerate(("+12025550180", "+12025550181"), start=2):
+            before_call = int(time.time())
+            command(f"call {caller}")
+            wait_for_invite(caller)
+            after_invite = int(time.time())
+            if cseq == 3:
+                wait_for_log("SIP phone unreachable", timeout=8)
+            command("hangup")
+            wait_for_log(f"queued missed-call SMS for GSM call number='{caller}'")
+            assert not any(p["headers"].get("x-gsm-sender") == caller
+                           for p in phone.received_sip_messages)
+            register(cseq)
+            missed = phone.wait_for(lambda p: p["first"].startswith("MESSAGE ")
+                                    and p["headers"].get("x-gsm-sender") == caller)
+            _, marker, timestamp = missed["body"].partition("Missed call at ")
+            assert marker, missed
+            call_time = timegm(time.strptime(timestamp, "%Y-%m-%d %H:%M:%S UTC"))
+            assert before_call <= call_time <= after_invite, missed
+            assert f"<sip:{caller}@dummy>" in missed["headers"]["from"], missed
+
+        responding_caller = "+12025550182"
+        command(f"call {responding_caller}")
+        phone._send_reply(wait_for_invite(responding_caller), 100, "Trying")
+        wait_for_log("received SIP response 100 to outgoing INVITE")
+        command("hangup")
+        wait_for_log(f"GSM call ended number='{responding_caller}'")
+        register(4)
+
+        live_caller = "+12025550183"
+        command(f"call {live_caller}")
+        stale_invite = wait_for_invite(live_caller)["headers"]["call-id"]
+        register(5)
+        live_invite = wait_for_invite(live_caller, previous=stale_invite)
+        phone.manual_invite_answer = False
+        phone.auto_answer_invite = True
+        phone._handle_incoming_invite(live_invite)
+        wait_for_log(f"GSM call answered number='{live_caller}'")
+        command("hangup")
+        phone.wait_for(lambda p: p["first"].startswith("BYE ")
+                       and p["headers"].get("call-id") == live_invite["headers"]["call-id"])
+        register(6)
+        assert len({p["headers"]["call-id"] for p in phone.received_sip_messages}) == 2
+
+        process.send_signal(signal.SIGINT)
+        assert process.wait(timeout=5) == 0
+        print("  -> PASS (missed calls before and after timeout, and reconnect during call setup)")
+    except Exception:
+        print("".join(logs))
+        raise
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        process.stdin.close()
+        drain.join(timeout=2)
+        phone.close()
 
 
 def run_passwordless_registration_test(bin_path):
@@ -3690,6 +3785,7 @@ def main():
     run_pty_e2e_tests(bin_path, use_null_audio=args.simulator_only)
     run_registration_test(bin_path)
     run_local_registration_test(bin_path)
+    run_stale_registration_test(bin_path)
     run_passwordless_registration_test(bin_path)
     with tempfile.TemporaryDirectory(prefix="gsm2sip-voice-") as voice_fixture_dir:
         write_dummy_voice_fixture(voice_fixture_dir)
@@ -3714,6 +3810,7 @@ def main():
         run_pty_e2e_tests(bin_path, use_null_audio=True, ip="::1")
         run_registration_test(bin_path, ip="::1")
         run_local_registration_test(bin_path, ip="::1")
+        run_stale_registration_test(bin_path, ip="::1")
     print("All integration tests PASSED!")
 
 

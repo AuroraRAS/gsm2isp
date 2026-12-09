@@ -2,6 +2,7 @@
 #define GSM2SIP_SIP_REGISTRAR_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 struct sip;
 struct sip_msg;
@@ -16,6 +17,7 @@ int sip_registrar_create(struct sip_registrar **out, struct sip *sip,
                          sip_registrar_registered_h *registered, void *arg);
 void sip_registrar_destroy(struct sip_registrar *registrar);
 bool sip_registrar_allows(const struct sip_registrar *registrar, const struct sip_msg *msg);
-const char *sip_registrar_peer(const struct sip_registrar *registrar);
+const char *sip_registrar_peer(const struct sip_registrar *registrar, uint64_t *registration);
+void sip_registrar_mark_unreachable(struct sip_registrar *registrar, uint64_t registration);
 
 #endif

@@ -132,6 +132,67 @@ static bool is_sip_transport_error(const char *reason)
     return false;
 }
 
+#if GSM2SIP_ENABLE_VOICE && (GSM2SIP_ENABLE_SIP_REGISTRAR || GSM2SIP_HAVE_CALLER_ID_REFRESH)
+static struct sip_ua *trace_ua;
+
+static void sip_trace_cb(bool tx, enum sip_transp tp, const struct sa *src,
+                         const struct sa *dst, const uint8_t *pkt, size_t len, void *arg)
+{
+    struct sip_ua *su = trace_ua;
+    if (!su || !pkt || !len)
+        return;
+
+    bool trace_invite = false;
+    bool trace_caller_id = false;
+#if GSM2SIP_ENABLE_SIP_REGISTRAR
+    struct sip_invite_attempt *attempt = &su->invite_attempt;
+    trace_invite = attempt->starting || (attempt->call && !attempt->responded);
+#endif
+#if GSM2SIP_HAVE_CALLER_ID_REFRESH
+    trace_caller_id = su->out_dlg.capturing_invite || su->out_dlg.call;
+#endif
+    if (!trace_invite && !trace_caller_id)
+        return;
+
+    struct mbuf *mb = mbuf_alloc(len);
+    if (!mb)
+        return;
+    struct sip_msg *msg = NULL;
+    int err = mbuf_write_mem(mb, pkt, len);
+    if (!err) {
+        mbuf_set_pos(mb, 0);
+        err = sip_msg_decode(&msg, mb);
+    }
+    mem_deref(mb);
+    if (err || !msg) {
+        mem_deref(msg);
+        return;
+    }
+
+#if GSM2SIP_ENABLE_SIP_REGISTRAR
+    /* The SIP session layer consumes 100 Trying without reporting call progress. */
+    if (trace_invite && !pl_strcmp(&msg->cseq.met, "INVITE")) {
+        if (tx && msg->req &&
+            (attempt->starting || !pl_strcmp(&msg->callid, sip_ua_call_id(attempt->call)))) {
+            if (pl_strcpy(&msg->via.branch, attempt->branch, sizeof(attempt->branch)))
+                attempt->branch[0] = '\0';
+            attempt->destination = *dst;
+        } else if (!tx && !msg->req && msg->scode >= 100 && msg->scode <= 699 &&
+                   attempt->branch[0] && !pl_strcmp(&msg->via.branch, attempt->branch) &&
+                   sa_cmp(src, &attempt->destination, SA_ALL)) {
+            attempt->responded = true;
+            LOG_DBG("sip", "received SIP response %u to outgoing INVITE", msg->scode);
+        }
+    }
+#endif
+#if GSM2SIP_HAVE_CALLER_ID_REFRESH
+    if (trace_caller_id)
+        sip_caller_id_trace(su, tx, msg);
+#endif
+    mem_deref(msg);
+}
+#endif
+
 static void bevent_cb(enum bevent_ev ev, struct bevent *event, void *arg)
 {
     struct sip_ua *su = arg;
@@ -238,9 +299,10 @@ static void bevent_cb(enum bevent_ev ev, struct bevent *event, void *arg)
         if (call && su->cbs.on_call_established)
             su->cbs.on_call_established(call, su->cbs.userdata);
         break;
-    case BEVENT_CALL_CLOSED:
+    case BEVENT_CALL_CLOSED: {
+        bool transport_error = is_sip_transport_error(txt);
         if (call) {
-            if (is_sip_transport_error(txt))
+            if (transport_error)
                 LOG_WRN("sip", "SIP connection lost peer='%s' call-id='%s' reason='%s'",
                         call_peeruri(call), call_id(call), txt);
             LOG_INF("sip", "SIP call ended peer='%s' call-id='%s' reason='%s'",
@@ -256,8 +318,13 @@ static void bevent_cb(enum bevent_ev ev, struct bevent *event, void *arg)
         sip_caller_id_on_closed(su, call);
 #endif
         if (call && su->cbs.on_call_closed)
-            su->cbs.on_call_closed(call, txt ? txt : "", su->cbs.userdata);
+            su->cbs.on_call_closed(call, txt ? txt : "", transport_error, su->cbs.userdata);
+#if GSM2SIP_ENABLE_SIP_REGISTRAR
+        if (su->invite_attempt.call == call)
+            memset(&su->invite_attempt, 0, sizeof(su->invite_attempt));
+#endif
         break;
+    }
     case BEVENT_CALL_DTMF_START:
         if (call && txt && txt[0]) {
             LOG_DBG("sip", "SIP DTMF received: '%c'", txt[0]);
@@ -476,6 +543,12 @@ int sip_ua_create(const struct gsm2sip_config *cfg,
     }
     su->ua_inited = true;
 
+#if GSM2SIP_ENABLE_VOICE && (GSM2SIP_ENABLE_SIP_REGISTRAR || GSM2SIP_HAVE_CALLER_ID_REFRESH)
+    if (GSM2SIP_HAVE_CALLER_ID_REFRESH || (cfg->sip_account[0] && !cfg->sip_peer[0])) {
+        trace_ua = su;
+        sip_set_trace_handler(uag_sip(), sip_trace_cb);
+    }
+#endif
 #if GSM2SIP_HAVE_CALLER_ID_REFRESH
     sip_caller_id_init(su);
 #endif
@@ -579,6 +652,12 @@ void sip_ua_destroy(struct sip_ua *su)
     }
 
     if (su->ua_inited) {
+#if GSM2SIP_ENABLE_VOICE && (GSM2SIP_ENABLE_SIP_REGISTRAR || GSM2SIP_HAVE_CALLER_ID_REFRESH)
+        if (trace_ua == su) {
+            sip_set_trace_handler(uag_sip(), NULL);
+            trace_ua = NULL;
+        }
+#endif
 #if GSM2SIP_HAVE_DUMMY_VOICE
         su->established_call = NULL;
         if (su->dummy_voice_registered)
@@ -628,14 +707,16 @@ void sip_ua_destroy(struct sip_ua *su)
     free(su);
 }
 
-const char *sip_ua_peer(const struct sip_ua *su)
+const char *sip_ua_peer(const struct sip_ua *su, uint64_t *registration)
 {
+    if (registration)
+        *registration = 0;
     if (!su)
         return NULL;
     if (su->cfg.sip_peer[0])
         return su->cfg.sip_peer;
 #if GSM2SIP_ENABLE_SIP_REGISTRAR
-    return sip_registrar_peer(su->registrar);
+    return sip_registrar_peer(su->registrar, registration);
 #else
     return NULL;
 #endif
@@ -676,6 +757,25 @@ void sip_ua_set_default_from_host(struct sip_ua *su, const char *host)
 }
 
 #if GSM2SIP_ENABLE_VOICE
+bool sip_ua_call_has_response(const struct sip_ua *su, const struct call *call)
+{
+#if GSM2SIP_ENABLE_SIP_REGISTRAR
+    if (call && su->invite_attempt.call == call && su->invite_attempt.responded)
+        return true;
+#endif
+    struct sa source;
+    uint16_t code = call_scode(call);
+    return (code >= 100 && code <= 699) ||
+           (!call_msg_src(call, &source) && sa_isset(&source, SA_ADDR));
+}
+
+void sip_ua_mark_peer_unreachable(struct sip_ua *su, uint64_t registration)
+{
+#if GSM2SIP_ENABLE_SIP_REGISTRAR
+    sip_registrar_mark_unreachable(su->registrar, registration);
+#endif
+}
+
 int sip_ua_place_call(struct sip_ua *su, const char *caller_number,
                       const char *target_uri, struct call **call_out)
 {
@@ -692,9 +792,18 @@ int sip_ua_place_call(struct sip_ua *su, const char *caller_number,
 #if GSM2SIP_HAVE_CALLER_ID_REFRESH
     sip_caller_id_begin_invite(su, from_uri);
 #endif
+#if GSM2SIP_ENABLE_SIP_REGISTRAR
+    struct sip_invite_attempt *attempt = &su->invite_attempt;
+    *attempt = (struct sip_invite_attempt){ .starting = su->registrar && !su->cfg.sip_peer[0] };
+#endif
 
     struct call *call = NULL;
     int err = ua_connect(su->ua, &call, from_uri, target_uri, VIDMODE_OFF);
+#if GSM2SIP_ENABLE_SIP_REGISTRAR
+    if (attempt->starting && !err)
+        attempt->call = call;
+    attempt->starting = false;
+#endif
 #if GSM2SIP_HAVE_CALLER_ID_REFRESH
     sip_caller_id_end_invite(su, call, err);
 #endif

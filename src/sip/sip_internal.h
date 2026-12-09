@@ -14,6 +14,16 @@
 #include <re.h>
 #include <baresip.h>
 
+#if GSM2SIP_ENABLE_VOICE && GSM2SIP_ENABLE_SIP_REGISTRAR
+struct sip_invite_attempt {
+    struct call *call;
+    struct sa destination;
+    char branch[128];
+    bool starting;
+    bool responded;
+};
+#endif
+
 struct sip_ua {
     struct gsm2sip_config cfg;
     struct sip_ua_callbacks cbs;
@@ -27,6 +37,9 @@ struct sip_ua {
 #endif
 #if GSM2SIP_ENABLE_VOICE
     const struct sip_msg *incoming_invite;
+#endif
+#if GSM2SIP_ENABLE_VOICE && GSM2SIP_ENABLE_SIP_REGISTRAR
+    struct sip_invite_attempt invite_attempt;
 #endif
 #if GSM2SIP_HAVE_DUMMY_VOICE
     struct call *established_call;

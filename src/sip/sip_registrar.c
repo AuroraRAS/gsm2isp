@@ -29,6 +29,7 @@ struct binding {
     uint64_t expires;
     uint64_t sequence;
     uint32_t cseq;
+    bool unreachable;
 };
 
 struct nonce_count {
@@ -445,7 +446,7 @@ static bool register_handler(const struct sip_msg *msg, void *arg)
         return true;
     }
 
-    bool had_peer = sip_registrar_peer(r) != NULL;
+    bool had_peer = sip_registrar_peer(r, NULL) != NULL;
     bool registered = false;
     switch (update_binding(r, msg, &registered)) {
     case 200:
@@ -549,7 +550,7 @@ bool sip_registrar_allows(const struct sip_registrar *r, const struct sip_msg *m
     return false;
 }
 
-const char *sip_registrar_peer(const struct sip_registrar *r)
+const char *sip_registrar_peer(const struct sip_registrar *r, uint64_t *registration)
 {
     if (!r)
         return NULL;
@@ -558,8 +559,27 @@ const char *sip_registrar_peer(const struct sip_registrar *r)
     const struct binding *latest = NULL;
     for (size_t i = 0; i < MAX_BINDINGS; ++i) {
         const struct binding *b = &r->bindings[i];
-        if (b->expires > now && (!latest || b->sequence > latest->sequence))
+        if (!b->unreachable && b->expires > now && (!latest || b->sequence > latest->sequence))
             latest = b;
     }
+    if (latest && registration)
+        *registration = latest->sequence;
     return latest ? latest->target : NULL;
+}
+
+void sip_registrar_mark_unreachable(struct sip_registrar *r, uint64_t registration)
+{
+    if (!r || !registration)
+        return;
+
+    for (size_t i = 0; i < MAX_BINDINGS; ++i) {
+        struct binding *b = &r->bindings[i];
+        if (b->sequence != registration || b->unreachable)
+            continue;
+
+        b->unreachable = true;
+        LOG_WRN("registrar", "SIP phone unreachable for account '%s' via %s",
+                r->username, b->target);
+        return;
+    }
 }

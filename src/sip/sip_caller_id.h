@@ -47,6 +47,7 @@ struct outgoing_call_dlg {
 
 void sip_caller_id_init(struct sip_ua *su);
 void sip_caller_id_close(struct sip_ua *su);
+void sip_caller_id_trace(struct sip_ua *su, bool tx, const struct sip_msg *msg);
 void sip_caller_id_begin_invite(struct sip_ua *su, const char *from_uri);
 void sip_caller_id_end_invite(struct sip_ua *su, struct call *call, int err);
 void sip_caller_id_on_established(struct sip_ua *su, struct call *call);

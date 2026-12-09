@@ -21,7 +21,8 @@ struct sip_ua_callbacks {
                              const char *dest_number, void *userdata);
     void (*on_call_ringing)(struct call *call, void *userdata);
     void (*on_call_established)(struct call *call, void *userdata);
-    void (*on_call_closed)(struct call *call, const char *reason, void *userdata);
+    void (*on_call_closed)(struct call *call, const char *reason, bool transport_error,
+                            void *userdata);
     void (*on_call_dtmf)(struct call *call, char digit, void *userdata);
 #endif
 #if GSM2SIP_ENABLE_SMS
@@ -50,8 +51,8 @@ int sip_ua_create(const struct gsm2sip_config *cfg,
  */
 void sip_ua_destroy(struct sip_ua *su);
 
-/** Return the configured peer URI or the most recently registered contact. */
-const char *sip_ua_peer(const struct sip_ua *su);
+/** Return the configured or most recent reachable peer. Use registration 0 for fixed peers. */
+const char *sip_ua_peer(const struct sip_ua *su, uint64_t *registration);
 
 /**
  * Set the default SIP From host used when --sip-from-host is not explicitly
@@ -66,6 +67,11 @@ void sip_ua_set_default_from_host(struct sip_ua *su, const char *host);
  */
 int sip_ua_place_call(struct sip_ua *su, const char *caller_number,
                       const char *target_uri, struct call **call_out);
+
+/** Report whether the outgoing INVITE received a SIP response. */
+bool sip_ua_call_has_response(const struct sip_ua *su, const struct call *call);
+
+void sip_ua_mark_peer_unreachable(struct sip_ua *su, uint64_t registration);
 
 #if GSM2SIP_HAVE_CALLER_ID_REFRESH
 /**

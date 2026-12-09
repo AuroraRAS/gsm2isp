@@ -10,8 +10,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static struct sip_ua *g_trace_su = NULL;
-
 static void out_dlg_reset(struct outgoing_call_dlg *dlg)
 {
     tmr_cancel(&dlg->refresh_tmr);
@@ -88,39 +86,9 @@ static void refresh_tmr_cb(void *arg)
     out_dlg_try_refresh((struct sip_ua *)arg);
 }
 
-static void sip_trace_cb(bool tx, enum sip_transp tp,
-                         const struct sa *src, const struct sa *dst,
-                         const uint8_t *pkt, size_t len, void *arg)
+void sip_caller_id_trace(struct sip_ua *su, bool tx, const struct sip_msg *msg)
 {
-    (void)tp;
-    (void)src;
-    (void)dst;
-    (void)arg;
-    struct sip_ua *su = g_trace_su;
-    if (!su || !pkt || len == 0)
-        return;
-
     struct outgoing_call_dlg *dlg = &su->out_dlg;
-    if (!dlg->capturing_invite && !dlg->call)
-        return;
-
-    struct mbuf *mb = mbuf_alloc(len);
-    if (!mb)
-        return;
-    if (mbuf_write_mem(mb, pkt, len) != 0) {
-        mem_deref(mb);
-        return;
-    }
-    mbuf_set_pos(mb, 0);
-
-    struct sip_msg *msg = NULL;
-    int err = sip_msg_decode(&msg, mb);
-    mem_deref(mb);
-    if (err || !msg) {
-        mem_deref(msg);
-        return;
-    }
-
     bool match = false;
     if (dlg->capturing_invite && tx && msg->req && pl_strcmp(&msg->met, "INVITE") == 0) {
         match = true;
@@ -132,10 +100,8 @@ static void sip_trace_cb(bool tx, enum sip_transp tp,
             match = true;
     }
 
-    if (!match) {
-        mem_deref(msg);
+    if (!match)
         return;
-    }
 
     if (tx && msg->req && pl_strcmp(&msg->met, "INVITE") == 0 && !dlg->sent_extra_requests) {
         pl_strcpy(&msg->callid, dlg->callid, sizeof(dlg->callid));
@@ -191,8 +157,6 @@ static void sip_trace_cb(bool tx, enum sip_transp tp,
         if (dlg->pending_number[0] && !dlg->in_flight)
             tmr_start(&dlg->refresh_tmr, 0, refresh_tmr_cb, su);
     }
-
-    mem_deref(msg);
 }
 
 static int send_id_refresh_request(struct sip_ua *su, bool is_reinvite, const char *from_uri);
@@ -513,16 +477,11 @@ static void send_in_dialog_bye(struct sip_ua *su)
 void sip_caller_id_init(struct sip_ua *su)
 {
     tmr_init(&su->out_dlg.refresh_tmr);
-    g_trace_su = su;
-    sip_set_trace_handler(uag_sip(), sip_trace_cb);
 }
 
 void sip_caller_id_close(struct sip_ua *su)
 {
     out_dlg_reset(&su->out_dlg);
-    if (g_trace_su == su)
-        g_trace_su = NULL;
-    sip_set_trace_handler(uag_sip(), NULL);
 }
 
 void sip_caller_id_begin_invite(struct sip_ua *su, const char *from_uri)
